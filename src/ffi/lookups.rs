@@ -557,7 +557,9 @@ fn serialize_send_record(
 /// Cache key from the first question; the name has no trailing dot (matches the cache writer).
 fn record_cache_key(rec: &dns_record::ares_dns_record_t) -> Option<CacheKey> {
     let (name, qtype, qclass) = rec.query_at(0)?;
-    let name = name.to_string_lossy();
+    // `to_string_lossy` allocates through std when the name is not UTF-8.
+    // The cache is optional, so skip it rather than allocating infallibly.
+    let name = name.to_str().ok()?;
     let flags = rec.flags();
     CacheKey::new(
         &name,

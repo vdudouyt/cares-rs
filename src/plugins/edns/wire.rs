@@ -253,26 +253,33 @@ pub(crate) fn set_cookie_option(buf: &mut ByteBuf, cookie: Option<&[u8]>) -> boo
     }
 
     let rdlen_offset = opt.rdata_offset.wrapping_sub(2);
+    if buf.get(rdlen_offset..rdlen_offset + 2).is_none() {
+        return false;
+    }
+    if !replace_range(buf, opt.rdata_offset..opt.rdata_offset + opt.rdata_len, &new_rdata) {
+        return false;
+    }
     let Some(slot) = buf.get_mut(rdlen_offset..rdlen_offset + 2) else { return false };
     slot.copy_from_slice(&(new_rdata.len() as u16).to_be_bytes());
-    replace_range(buf, opt.rdata_offset..opt.rdata_offset + opt.rdata_len, &new_rdata);
     true
 }
 
 /// Replace `range` with `data`, preserving order. The allocator-backed Vec
-/// cannot use `splice`/`drain` on stable Rust.
-fn replace_range(buf: &mut ByteBuf, range: std::ops::Range<usize>, data: &[u8]) {
+/// cannot use `splice`/`drain` on stable Rust. False means the grow allocation
+/// failed; the buffer is untouched.
+fn replace_range(buf: &mut ByteBuf, range: std::ops::Range<usize>, data: &[u8]) -> bool {
     let old_len = buf.len();
     let removed = range.len();
     let new_len = old_len - removed + data.len();
     if data.len() > removed && buf.resize(new_len, 0).is_err() {
-        return;
+        return false;
     }
     if data.len() != removed {
         buf.copy_within(range.end..old_len, range.start + data.len());
     }
     buf[range.start..range.start + data.len()].copy_from_slice(data);
     buf.truncate(new_len);
+    true
 }
 
 /// Cookie support state for one server (upstream `ares_cookie_t`, minus timers).

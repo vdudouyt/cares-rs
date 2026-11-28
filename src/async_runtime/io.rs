@@ -17,7 +17,9 @@ use crate::async_runtime::socket::Socket;
 
 /// The uniform dead-socket error (EOF / hard recv failure).
 pub fn dead() -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed")
+    // `io::Error::new` boxes the message through the global allocator; a
+    // plain `ErrorKind` carries the same classification without allocating.
+    io::ErrorKind::UnexpectedEof.into()
 }
 
 /// A socket registered with the reactor; dropping it deregisters the fd before

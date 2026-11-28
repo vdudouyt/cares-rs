@@ -103,7 +103,7 @@ impl Conn {
                 if n == bytes.len() {
                     Ok(())
                 } else {
-                    Err(io::Error::new(io::ErrorKind::WriteZero, "short datagram send"))
+                    Err(io::ErrorKind::WriteZero.into())
                 }
             }
         }
