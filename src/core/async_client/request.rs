@@ -40,7 +40,10 @@ impl AsyncClient {
         if query.payload.len() > u16::MAX as usize {
             return (Err(ARES_EBADQUERY), 0);
         }
-        let q = self.create_query_state(query);
+        let q = match self.create_query_state(query) {
+            Ok(q) => q,
+            Err(e) => return (Err(e.code()), 0),
+        };
         self.maybe_spawn_probe(&q);
         self.run_reserved_query_impl(q, cancelled).await
     }
@@ -51,15 +54,17 @@ impl AsyncClient {
             return;
         }
         let Some(server) = self.shared.health.borrow().pick_probe(q.opts.failover_delay, q.server) else { return };
-        let Ok(query) = self.reserve(ByteBuf::from_slice(&q.payload)) else { return };
+        let Ok(payload) = Vec::from_slice_in(&q.payload, crate::mem::allocator()) else { return };
+        let Ok(query) = self.reserve(payload) else { return };
         self.shared.health.borrow_mut().set_probing(server, true);
+        let Ok(client) = self.copy() else { return };
         let probe = Probe { query: Some(query), server, shared: self.shared.clone() };
-        let _ = self.rt.spawn(self.copy().probe(probe), |_| {});
+        let _ = self.rt.spawn(client.probe(probe), |_| {});
     }
 
     async fn probe(self, mut probe: Probe) {
         let Some(query) = probe.query.take() else { return };
-        let mut q = self.create_query_state(query);
+        let Ok(mut q) = self.create_query_state(query) else { return };
         q.server = probe.server;
         q.no_retry = true;
         let _ = self.run_reserved_query_impl(q, &Cell::new(false)).await;
@@ -185,15 +190,15 @@ impl AsyncClient {
 
     /// Per-query state before the first attempt: starting transport, first
     /// server, and the packet as the plugins' `on_start` hooks leave it.
-    fn create_query_state(&self, query: ReservedQuery) -> QueryState {
+    fn create_query_state(&self, query: ReservedQuery) -> Result<QueryState, AresError> {
         let use_tcp = self.config.options.use_vc;
         let server = self.shared.health.borrow().pick_next();
-        let mut payload = ByteBuf::from_slice(&query.payload);
+        let mut payload = Vec::from_slice_in(&query.payload, crate::mem::allocator())?;
         let cx = Ctx { client: self, server, use_tcp, rejections: 0 };
         for plugin in &self.plugins {
             plugin.on_start(&cx, &mut payload);
         }
-        QueryState {
+        Ok(QueryState {
             opts: self.opts(),
             qid: query.lease,
             payload,
@@ -202,7 +207,7 @@ impl AsyncClient {
             try_count: 0,
             rejections: 0,
             no_retry: false,
-        }
+        })
     }
 
     /// Offer an accepted or rejected reply to the plugins; the first to claim
@@ -238,7 +243,7 @@ impl AsyncClient {
 
         // The plugins rewrite this send's copy of the packet.
         let cx = Ctx { client: self, server, use_tcp: q.use_tcp, rejections: q.rejections };
-        let mut wire = q.payload.clone();
+        let mut wire = q.payload.clone_in(crate::mem::allocator()).map_err(|_| ARES_ENOMEM)?;
         for plugin in &self.plugins {
             plugin.on_send(&cx, &mut wire)?;
         }
@@ -251,7 +256,8 @@ impl AsyncClient {
                 self.shared.next_u16(),
             );
         let sent = if q.use_tcp {
-            conn.send(&frame_tcp(&wire), deadline).await
+            let framed = frame_tcp(&wire).map_err(|e| e.code())?;
+            conn.send(&framed, deadline).await
         } else {
             conn.send(&wire, deadline).await
         };
@@ -585,7 +591,7 @@ mod tests {
         };
         let client = AsyncClient::build(config, crate::mem::rc_factory(TestFactory).unwrap(), 53, 53, Runtime::try_new().unwrap()).unwrap();
 
-        let payload = || ByteBuf::from([0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let payload = || ByteBuf::from(crate::mem::vec_from_array([0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap());
         let first = client.reserve(payload()).expect("first reserve");
         let second = client.reserve(payload()).expect("second reserve");
         assert_ne!(first.qid(), second.qid());

@@ -28,7 +28,7 @@ use std::ffi::c_int;
 
 use crate::mem::{CString, String, Vec};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::pin;
 use std::task::Poll;
 use crate::mem::Rc;
@@ -36,7 +36,6 @@ use std::time::{Duration, Instant};
 
 use crate::mem::{BufMut, ByteBuf};
 use futures_util::{select_biased, FutureExt};
-use rand::Rng;
 
 use crate::core::cache::{CacheKey, QueryCache};
 use crate::core::conn::Conn;
@@ -199,22 +198,23 @@ impl AsyncClient {
     /// shared `Rc`s (the server list included).
     pub(crate) fn derive(&self) -> Result<Self, AresError> {
         self.hosts()?;
-        Ok(self.copy())
+        self.copy()
     }
 
     /// Hand the caller the conns evicted by the last server-list change. The
     /// caller drops them after releasing the channel state borrow: closing a
     /// conn fires the socket-state callback, which may re-enter the channel.
     pub(crate) fn take_pending_drops(&self) -> Vec<DroppedConn> {
-        std::mem::take(&mut *self.pending_drops.borrow_mut())
+        std::mem::replace(&mut *self.pending_drops.borrow_mut(), crate::mem::empty_vec())
     }
 
     /// The per-lookup copy without the lazy hosts load: `derive` minus the
     /// hosts load, for a lookup copy (hosts already loaded) that needs a copy
     /// of its own, e.g. to spawn a failover probe.
-    fn copy(&self) -> Self {
-        AsyncClient {
-            config: self.config.clone(),
+    fn copy(&self) -> Result<Self, AresError> {
+        let alloc = crate::mem::allocator();
+        Ok(AsyncClient {
+            config: self.config.try_clone()?,
             rt: self.rt.handle(),
             factory: self.factory.clone(),
             hosts: self.hosts.clone(),
@@ -224,23 +224,23 @@ impl AsyncClient {
             socket_receive_buffer_size: self.socket_receive_buffer_size,
             local_ip4: self.local_ip4,
             local_ip6: self.local_ip6,
-            local_dev: self.local_dev.clone(),
+            local_dev: self.local_dev.clone_in(alloc)?,
             shared: self.shared.clone(),
-            plugins: self.plugins.clone(),
-            sortlist: self.sortlist.clone(),
+            plugins: self.plugins.clone_in(alloc)?,
+            sortlist: self.sortlist.clone_in(alloc)?,
             flags: self.flags,
             ednspsz: self.ednspsz,
             maxtimeout: self.maxtimeout,
             optmask: self.optmask,
-            lookups: self.lookups.clone(),
-            resolvconf_path: self.resolvconf_path.clone(),
-            hosts_path: self.hosts_path.clone(),
+            lookups: self.lookups.clone_in(alloc)?,
+            resolvconf_path: self.resolvconf_path.clone_in(alloc)?,
+            hosts_path: self.hosts_path.clone_in(alloc)?,
             udp_max_queries: self.udp_max_queries,
             servers: self.servers.clone(),
             server_failover_retry_chance: self.server_failover_retry_chance,
             server_failover_retry_delay: self.server_failover_retry_delay,
-            pending_drops: RefCell::new(Vec::new()),
-        }
+            pending_drops: RefCell::new(crate::mem::empty_vec()),
+        })
     }
 
     /// The hosts table; empty only on the channel-owned instance before first use.
@@ -266,7 +266,7 @@ impl AsyncClient {
 
     /// ares_gethostbyname_file: a synchronous hosts-file-only lookup.
     pub(crate) fn gethostbyname_file(&self, name: &str, family: i32) -> Result<Hostent, AresError> {
-        hosts_file_lookup(self, name, family).map(Hostent::from_lookup)
+        hosts_file_lookup(self, name, family).and_then(Hostent::from_lookup)
     }
 
     /// ARES_FLAG_NORECURSE clears the RD bit in constructed queries.

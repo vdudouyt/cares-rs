@@ -312,12 +312,12 @@ fn ns_reply(buf: &[u8]) -> Result<Hostent, c_int> {
     let res = addr_reply(buf, RECORD_TYPE_NS, ReplyRequire::ItemsOrAliases).map_err(|e| e.code())?;
     // Upstream reports an IPv4-shaped hostent with no addresses for NS
     // replies, even though NS answers carry no address data.
-    Ok(Hostent::from_parsed_explicit(
+    Hostent::from_parsed_explicit(
         res,
         libc::AF_INET,
         std::mem::size_of::<libc::in_addr>(),
         None,
-    ))
+    ).map_err(|e| e.code())
 }
 
 pub(crate) unsafe fn parse_to_hostent<T: AddrTTL>(expected_record_type: u16, abuf: *const u8, alen: c_int, out: *mut *mut libc::hostent, out_addrttls: *mut T, out_naddrttls: *mut c_int, family: c_int) -> c_int {
@@ -330,14 +330,14 @@ pub(crate) unsafe fn parse_to_hostent<T: AddrTTL>(expected_record_type: u16, abu
     };
     let on_success = |res: ParsedRRs<AddrRecord>| -> c_int {
         if !out_addrttls.is_null() && !out_naddrttls.is_null() {
-            let pairs = addrttl_fill(&res.items, T::WANT_V4, unsafe { *out_naddrttls });
+            let pairs = match addrttl_fill(&res.items, T::WANT_V4, unsafe { *out_naddrttls }) { Ok(p) => p, Err(e) => return e.code() };
             for (i, (ip, ttl)) in pairs.iter().enumerate() {
                 unsafe { (*out_addrttls.add(i)).write(ip, *ttl) };
             }
             unsafe { *out_naddrttls = pairs.len() as c_int };
         }
         if !out.is_null() {
-            match unsafe { build_hostent(Hostent::from_parsed(res, family)) } {
+            match Hostent::from_parsed(res, family).map_err(|e| e.code()).and_then(|h| unsafe { build_hostent(h) }) {
                 Ok(ptr) => unsafe { *out = ptr },
                 Err(e) => {
                     unsafe { *out = std::ptr::null_mut() };
@@ -398,7 +398,7 @@ pub unsafe extern "C" fn ares_parse_ptr_reply(abuf: *const u8, alen: c_int, addr
                 family,
                 length,
                 raw_addr,
-            ))
+            ).map_err(|e| e.code())?)
         }
     };
     unsafe { ares_fn_wrapper(out, build) }
@@ -511,7 +511,7 @@ pub unsafe extern "C" fn ares_inet_ntop(af: c_int, src: *const c_void, dst: *mut
     match af {
         libc::AF_INET => {
             let addr = unsafe { *(src as *const [u8; 4]) };
-            let mut s = crate::mem::String::new();
+            let mut s = crate::mem::String::new_in(crate::mem::allocator());
             use std::fmt::Write;
             let _ = write!(s, "{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]);
             if s.len() + 1 > size as usize { return std::ptr::null(); }
@@ -524,7 +524,7 @@ pub unsafe extern "C" fn ares_inet_ntop(af: c_int, src: *const c_void, dst: *mut
         libc::AF_INET6 => {
             let addr = unsafe { *(src as *const [u8; 16]) };
             let ip6 = std::net::Ipv6Addr::from(addr);
-            let mut s = crate::mem::String::new();
+            let mut s = crate::mem::String::new_in(crate::mem::allocator());
             use std::fmt::Write;
             let _ = write!(s, "{ip6}");
             if s.len() + 1 > size as usize { return std::ptr::null(); }

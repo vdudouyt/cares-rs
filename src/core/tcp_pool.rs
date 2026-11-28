@@ -19,19 +19,21 @@ pub(crate) fn dns_tag(frame: &[u8]) -> Option<u16> {
 
 /// DNS-over-TCP framing (RFC 1035 §4.2.2): a u16-BE length prefixes each
 /// message. Pops one complete message off a reassembly buffer.
-pub(crate) fn dns_frame(rbuf: &mut crate::mem::ByteBuf) -> Option<ByteBuf> {
+pub(crate) fn dns_frame(
+    rbuf: &mut crate::mem::ByteBuf,
+) -> Result<Option<ByteBuf>, crate::mem::NoMemory> {
     if rbuf.len() < 2 {
-        return None;
+        return Ok(None);
     }
     let payload_len = u16::from_be_bytes([rbuf[0], rbuf[1]]) as usize;
     if rbuf.len() < 2 + payload_len {
-        return None;
+        return Ok(None);
     }
-    let msg = ByteBuf::from_slice(&rbuf[2..2 + payload_len]);
+    let msg = Vec::from_slice_in(&rbuf[2..2 + payload_len], crate::mem::allocator())?;
     let remaining = rbuf.len() - (2 + payload_len);
     rbuf.copy_within(2 + payload_len.., 0);
     rbuf.truncate(remaining);
-    Some(msg)
+    Ok(Some(msg))
 }
 
 /// One tag's inbox slot: the routed reply plus the waiting task's waker, so a
@@ -66,7 +68,7 @@ impl TcpConn {
     /// A fresh shared connection over `sock`, already created and connected by
     /// the caller outside any pool borrow so socket callbacks fire with no cell held.
     pub(crate) fn new(sock: Rc<AsyncSocket>) -> Result<Rc<RefCell<Self>>, crate::mem::NoMemory> {
-        crate::mem::rc(RefCell::new(TcpConn { sock, rbuf: ByteBuf::new(), inbox: HashMap::new() }))
+        crate::mem::rc(RefCell::new(TcpConn { sock, rbuf: Vec::new_in(crate::mem::allocator()), inbox: HashMap::new() }))
     }
 
     /// Open an inbox slot for a query's id. Ids are unique channel-wide
@@ -112,14 +114,18 @@ impl TcpConn {
     /// this conn, e.g. a cancel releasing its slots).
     pub(crate) fn poll_read(conn: &RefCell<Self>, tag: u16) -> Poll<io::Result<crate::mem::ByteBuf>> {
         let sock = conn.borrow().sock.clone();
-        let mut bytes = ByteBuf::new();
+        let mut bytes = Vec::new_in(crate::mem::allocator());
         let alive = match sock.read_stream(&mut bytes) {
             Ok(Some(0)) | Err(_) => false,
             Ok(_) => true,
         };
         let mut this = conn.borrow_mut();
-        this.rbuf.extend_from_slice(&bytes);
-        this.route();
+        if this.rbuf.extend_from_slice(&bytes).is_err() {
+            return Poll::Ready(Err(io::ErrorKind::OutOfMemory.into()));
+        }
+        if let Err(e) = this.route() {
+            return Poll::Ready(Err(e));
+        }
         match this.take(tag) {
             Some(msg) => Poll::Ready(Ok(msg)),
             None if !alive => Poll::Ready(Err(dead())),
@@ -129,8 +135,8 @@ impl TcpConn {
 
     /// Reassemble frames from `rbuf` and route each by tag into `inbox`
     /// (unknown tags dropped).
-    fn route(&mut self) {
-        while let Some(frame) = dns_frame(&mut self.rbuf) {
+    fn route(&mut self) -> io::Result<()> {
+        while let Some(frame) = dns_frame(&mut self.rbuf).map_err(|_| io::ErrorKind::OutOfMemory)? {
             if let Some(tag) = dns_tag(&frame) {
                 if let Some(slot) = self.inbox.get_mut(&tag) {
                     slot.deliver(frame);
@@ -141,6 +147,7 @@ impl TcpConn {
                 slot.deliver(frame);
             }
         }
+        Ok(())
     }
 }
 
@@ -162,14 +169,17 @@ impl TcpPool {
 
     #[must_use = "drop the evicted conns after releasing the pool borrow"]
     pub fn clear(&mut self) -> Vec<Rc<RefCell<TcpConn>>> {
-        self.conns.drain().map(|(_, conn)| conn).collect()
+        crate::mem::collect_vec(self.conns.drain().map(|(_, conn)| conn)).unwrap_or_else(|_| crate::mem::empty_vec())
     }
 
     /// Evict the conns of servers no longer in `keep` (a server-list change).
     #[must_use = "drop the evicted conns after releasing the pool borrow"]
     pub fn retain_servers(&mut self, keep: &[ServerId]) -> Vec<Rc<RefCell<TcpConn>>> {
-        let gone: Vec<ServerId> = self.conns.keys().filter(|id| !keep.contains(id)).copied().collect();
-        gone.into_iter().filter_map(|id| self.conns.remove(&id)).collect()
+        let gone: Vec<ServerId> = crate::mem::collect_vec(
+            self.conns.keys().filter(|id| !keep.contains(id)).copied(),
+        ).unwrap_or_else(|_| crate::mem::empty_vec());
+        crate::mem::collect_vec(gone.into_iter().filter_map(|id| self.conns.remove(&id)))
+            .unwrap_or_else(|_| crate::mem::empty_vec())
     }
 
     #[must_use = "drop the evicted conn after releasing the pool borrow"]
@@ -224,21 +234,21 @@ mod tests {
 
     #[test]
     fn dns_frame_extraction() {
-        let mut rbuf = ByteBuf::from([0x00, 0x03, 1, 2, 3, 0x00]);
-        assert_eq!(dns_frame(&mut rbuf), Some(ByteBuf::from([1, 2, 3])));
+        let mut rbuf = ByteBuf::from(crate::mem::vec_from_array([0x00, 0x03, 1, 2, 3, 0x00]).unwrap());
+        assert_eq!(dns_frame(&mut rbuf).unwrap(), Some(ByteBuf::from(crate::mem::vec_from_array([1, 2, 3]).unwrap())));
         assert_eq!(rbuf.as_slice(), &[0x00]); // partial next frame stays buffered
-        assert_eq!(dns_frame(&mut rbuf), None);
-        rbuf.push(0x02);
-        assert_eq!(dns_frame(&mut rbuf), None); // length known, payload missing
-        rbuf.extend_from_slice(&[9, 8]);
-        assert_eq!(dns_frame(&mut rbuf), Some(ByteBuf::from([9, 8])));
+        assert_eq!(dns_frame(&mut rbuf).unwrap(), None);
+        rbuf.push(0x02).unwrap();
+        assert_eq!(dns_frame(&mut rbuf).unwrap(), None); // length known, payload missing
+        rbuf.extend_from_slice(&[9, 8]).unwrap();
+        assert_eq!(dns_frame(&mut rbuf).unwrap(), Some(ByteBuf::from(crate::mem::vec_from_array([9, 8]).unwrap())));
         assert!(rbuf.is_empty());
     }
 
     /// `release` frees only its own query's slot.
     #[test]
     fn release_frees_only_its_slot() {
-        let mut tc = TcpConn { sock: Runtime::new().unwrap().register_socket(crate::mem::rc_socket(DummySock).unwrap()).unwrap(), rbuf: ByteBuf::new(), inbox: HashMap::new() };
+        let mut tc = TcpConn { sock: Runtime::new().unwrap().register_socket(crate::mem::rc_socket(DummySock).unwrap()).unwrap(), rbuf: Vec::new_in(crate::mem::allocator()), inbox: HashMap::new() };
         tc.register_query(7);
         tc.register_query(9);
         assert!(tc.has_waiter(7) && tc.has_waiter(9));

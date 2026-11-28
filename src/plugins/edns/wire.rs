@@ -3,7 +3,6 @@
 
 use std::time::Instant;
 
-use rand::Rng;
 use crate::mem::ByteBuf;
 use arrayvec::ArrayVec;
 
@@ -143,11 +142,14 @@ pub(crate) fn append_opt(buf: &mut ByteBuf, udp_size: u16) -> bool {
     let Some(arcount) = header_u16(buf, 10) else { return false };
     let Some(new_arcount) = arcount.checked_add(1) else { return false };
     buf[10..12].copy_from_slice(&new_arcount.to_be_bytes());
-    buf.push(0);
-    buf.extend_from_slice(&OPT_TYPE.to_be_bytes());
-    buf.extend_from_slice(&udp_size.to_be_bytes());
-    buf.extend_from_slice(&0u32.to_be_bytes()); // extended RCODE / version / flags
-    buf.extend_from_slice(&0u16.to_be_bytes());
+    if buf.push(0).is_err()
+        || buf.extend_from_slice(&OPT_TYPE.to_be_bytes()).is_err()
+        || buf.extend_from_slice(&udp_size.to_be_bytes()).is_err()
+        || buf.extend_from_slice(&0u32.to_be_bytes()).is_err()
+        || buf.extend_from_slice(&0u16.to_be_bytes()).is_err()
+    {
+        return false;
+    }
     true
 }
 
@@ -202,7 +204,12 @@ pub(crate) fn set_cookie_option(buf: &mut ByteBuf, cookie: Option<&[u8]>) -> boo
     let Some(opt) = find_opt(buf) else { return true };
     let Some(old_rdata) = opt.rdata(buf) else { return false };
 
-    let mut new_rdata = ByteBuf::with_capacity(old_rdata.len() + cookie.map_or(0, |c| 4 + c.len()));
+    let Ok(mut new_rdata) = ByteBuf::with_capacity_in(
+        old_rdata.len() + cookie.map_or(0, |c| 4 + c.len()),
+        crate::mem::allocator(),
+    ) else {
+        return false;
+    };
     let mut rest = old_rdata;
     while !rest.is_empty() {
         if rest.len() < 4 {
@@ -213,8 +220,8 @@ pub(crate) fn set_cookie_option(buf: &mut ByteBuf, cookie: Option<&[u8]>) -> boo
         if rest.get(4..4 + len).is_none() {
             return false;
         }
-        if code != OPT_COOKIE {
-            new_rdata.extend_from_slice(&rest[..4 + len]);
+        if code != OPT_COOKIE && new_rdata.extend_from_slice(&rest[..4 + len]).is_err() {
+            return false;
         }
         rest = &rest[4 + len..];
     }
@@ -222,9 +229,12 @@ pub(crate) fn set_cookie_option(buf: &mut ByteBuf, cookie: Option<&[u8]>) -> boo
         if cookie.len() > u16::MAX as usize {
             return false;
         }
-        new_rdata.extend_from_slice(&OPT_COOKIE.to_be_bytes());
-        new_rdata.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
-        new_rdata.extend_from_slice(cookie);
+        if new_rdata.extend_from_slice(&OPT_COOKIE.to_be_bytes()).is_err()
+            || new_rdata.extend_from_slice(&(cookie.len() as u16).to_be_bytes()).is_err()
+            || new_rdata.extend_from_slice(cookie).is_err()
+        {
+            return false;
+        }
     }
     if new_rdata.len() > u16::MAX as usize {
         return false;
@@ -255,8 +265,8 @@ fn replace_range(buf: &mut ByteBuf, range: std::ops::Range<usize>, data: &[u8]) 
     let old_len = buf.len();
     let removed = range.len();
     let new_len = old_len - removed + data.len();
-    if data.len() > removed {
-        buf.resize(new_len, 0);
+    if data.len() > removed && buf.resize(new_len, 0).is_err() {
+        return;
     }
     if data.len() != removed {
         buf.copy_within(range.end..old_len, range.start + data.len());
@@ -394,6 +404,7 @@ impl ServerCookie {
 }
 
 #[cfg(test)]
+#[allow(unused_must_use)]
 mod tests {
     use super::*;
     use rand::SeedableRng;
@@ -401,10 +412,10 @@ mod tests {
     fn rng() -> rand::rngs::StdRng { rand::rngs::StdRng::seed_from_u64(1) }
 
     fn query() -> ByteBuf {
-        let mut q = ByteBuf::from([
+        let mut q = crate::mem::vec_from_array([
             0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
-        ]);
+        ]).unwrap();
         assert!(append_opt(&mut q, 1280));
         q
     }
@@ -424,7 +435,7 @@ mod tests {
     fn cookie_append_checks_total_message_length() {
         // Header with one empty OPT at offset 12 plus padding, near the 16-bit limit.
         let make = |len: usize| {
-            let mut buf = ByteBuf::from_slice(&vec![0u8; len]);
+            let mut buf = ByteBuf::from_slice_in(&vec![0u8; len], crate::mem::allocator()).unwrap();
             buf[10..12].copy_from_slice(&1u16.to_be_bytes());
             buf[12] = 0;
             buf[13..15].copy_from_slice(&41u16.to_be_bytes());
@@ -433,7 +444,7 @@ mod tests {
         };
 
         let mut too_big = make(65530);
-        let original = too_big.clone();
+        let original = too_big.clone_in(crate::mem::allocator()).unwrap();
         assert!(!set_cookie_option(&mut too_big, Some(&[1u8; 8])));
         assert_eq!(too_big, original, "failed append must not truncate/mutate");
 
@@ -447,13 +458,13 @@ mod tests {
     fn append_opt_rejects_messages_without_room_for_the_whole_rr() {
         // 65531 bytes + the 11-byte OPT overflows the 16-bit message length, so it
         // must be rejected without mutating the buffer.
-        let mut buf = ByteBuf::from_slice(&vec![0u8; 65531]);
+        let mut buf = ByteBuf::from_slice_in(&vec![0u8; 65531], crate::mem::allocator()).unwrap();
         assert!(!append_opt(&mut buf, 1280));
         assert_eq!(buf.len(), 65531);
         assert_eq!(header_u16(&buf, 10), Some(0));
 
         // Exactly 65535 bytes is still representable.
-        let mut fits = ByteBuf::from_slice(&vec![0u8; 65524]);
+        let mut fits = ByteBuf::from_slice_in(&vec![0u8; 65524], crate::mem::allocator()).unwrap();
         assert!(append_opt(&mut fits, 1280));
         assert_eq!(fits.len(), 65535);
         assert_eq!(header_u16(&fits, 10), Some(1));
@@ -462,11 +473,11 @@ mod tests {
     #[test]
     fn strip_preserves_other_additions() {
         // One non-OPT additional (root-named TXT RR) before OPT.
-        let mut q = ByteBuf::from([
+        let mut q = crate::mem::vec_from_array([
             0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
             7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
             0, 0, 16, 0, 1, 0, 0, 0, 0, 0, 1, 0xAA,
-        ]);
+        ]).unwrap();
         assert!(append_opt(&mut q, 1232));
         assert!(strip_opt(&mut q));
         assert_eq!(header_u16(&q, 10), Some(1));
@@ -478,7 +489,7 @@ mod tests {
         let mut q = query();
         let opt = find_opt(&q).expect("opt");
         let custom = [0x00, 0x03, 0x00, 0x02, 0xAA, 0xBB];
-        let mut rdata = ByteBuf::from_slice(&custom);
+        let mut rdata = ByteBuf::from_slice_in(&custom, crate::mem::allocator()).unwrap();
         rdata.extend_from_slice(&[0x00, 0x0A, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8]);
         replace_range(&mut q, opt.rdata_offset..opt.rdata_offset + opt.rdata_len, &rdata);
         let rdlen_off = opt.rdata_offset - 2;
@@ -496,7 +507,7 @@ mod tests {
     #[test]
     fn malformed_messages_do_not_panic() {
         for len in 0..40 {
-            let mut buf = ByteBuf::from_slice(&vec![0xff; len]);
+            let mut buf = ByteBuf::from_slice_in(&vec![0xff; len], crate::mem::allocator()).unwrap();
             let _ = find_opt(&buf);
             let _ = has_opt(&buf);
             let _ = cookie_option(&buf);
@@ -532,7 +543,7 @@ mod tests {
     }
 
     fn response_with_cookie(cookie: &[u8]) -> ByteBuf {
-        let mut resp = ByteBuf::from([0, 1, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut resp = crate::mem::vec_from_array([0, 1, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         assert!(append_opt(&mut resp, 1280));
         set_cookie_option(&mut resp, Some(cookie));
         resp

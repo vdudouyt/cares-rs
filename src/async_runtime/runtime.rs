@@ -608,23 +608,23 @@ mod tests {
     fn cancellation_snapshot_survives_reentry_and_slot_reuse() {
         let rt = Runtime::<u8>::try_new().unwrap();
         let handle = rt.handle();
-        let results = crate::mem::rc(RefCell::new(Vec::new())).unwrap();
+        let results = crate::mem::rc(RefCell::new(Vec::new_in(crate::mem::allocator()))).unwrap();
         let delivered = results.clone();
         rt.spawn(pending::<()>(), move |result| {
-            delivered.borrow_mut().push((0, result));
+            let _ = delivered.borrow_mut().push((0, result));
             handle.cancel_all(|| 2);
             // Reuse all the slots from the outer cancellation snapshot.
             for id in 3..6 {
                 let delivered = delivered.clone();
                 handle.spawn(pending::<()>(), move |result| {
-                    delivered.borrow_mut().push((id, result));
+                    let _ = delivered.borrow_mut().push((id, result));
                 }).unwrap();
             }
         }).unwrap();
         for id in 1..3 {
             let delivered = results.clone();
             rt.spawn(pending::<()>(), move |result| {
-                delivered.borrow_mut().push((id, result));
+                let _ = delivered.borrow_mut().push((id, result));
             }).unwrap();
         }
         rt.cancel_all(|| 1);

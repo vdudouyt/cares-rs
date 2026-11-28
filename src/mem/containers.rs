@@ -31,6 +31,7 @@ impl<K, V> HashMap<K, V> {
 pub(crate) struct Entry<'a, K, V>(fc::hash_map::Entry<'a, K, V>);
 
 impl<'a, K, V> Entry<'a, K, V> {
+    #[allow(dead_code)]
     pub(crate) fn or_insert(self, default: V) -> &'a mut V { self.0.or_insert(default) }
     pub(crate) fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
         self.0.or_insert_with(default)

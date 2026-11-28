@@ -38,7 +38,7 @@ impl AsyncClient {
         if no_servers(self) {
             return Err(ARES_ENOSERVER.into());
         }
-        self.reserve(ByteBuf::from(query_buf))
+        self.reserve(ByteBuf::from_slice_in(query_buf, crate::mem::allocator())?)
     }
 
     /// Reserve a channel-unique transaction id (upstream `generate_unique_qid`)
@@ -55,11 +55,11 @@ impl AsyncClient {
 }
 
 /// Wrap a DNS payload in the 2-byte big-endian length prefix (RFC 1035 §4.2.2).
-pub(super) fn frame_tcp(payload: &[u8]) -> ByteBuf {
-    let mut framed = ByteBuf::with_capacity(2 + payload.len());
-    framed.put_u16(payload.len() as u16);
-    framed.extend_from_slice(payload);
-    framed
+pub(super) fn frame_tcp(payload: &[u8]) -> Result<ByteBuf, AresError> {
+    let mut framed = ByteBuf::with_capacity_in(2 + payload.len(), crate::mem::allocator())?;
+    framed.put_u16(payload.len() as u16).map_err(AresError::from)?;
+    framed.extend_from_slice(payload)?;
+    Ok(framed)
 }
 
 /// Validate an untruncated class/type pair like ares_dns_record_query_add: both
@@ -148,9 +148,9 @@ pub(crate) fn build_query(
         name_str
     };
     let labels: crate::mem::Vec<&str> = if clean_name.is_empty() {
-        crate::mem::Vec::new()
+        crate::mem::empty_vec()
     } else {
-        let mut result = crate::mem::Vec::new();
+        let mut result = crate::mem::empty_vec();
         let mut current_start = 0;
         let bytes = clean_name.as_bytes();
         let mut i = 0;
@@ -158,7 +158,7 @@ pub(crate) fn build_query(
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 i += 2;
             } else if bytes[i] == b'.' {
-                result.push(&clean_name[current_start..i]);
+                result.push(&clean_name[current_start..i])?;
                 current_start = i + 1;
                 i += 1;
             } else {
@@ -168,7 +168,7 @@ pub(crate) fn build_query(
         if current_start <= bytes.len() {
             let last = &clean_name[current_start..];
             if !last.is_empty() {
-                result.push(last);
+                result.push(last)?;
             }
         }
         result
@@ -177,7 +177,7 @@ pub(crate) fn build_query(
     // Total is the unescaped presentation length (upstream's 255-byte check).
     let mut total_len = 0usize;
     for label in &labels {
-        let unescaped = unescape_label(label);
+        let unescaped = unescape_label(label)?;
         if unescaped.is_empty() {
             return Err(ARES_EBADNAME.into());
         }
@@ -197,80 +197,80 @@ pub(crate) fn build_query(
     }
 
     let flags: u16 = if rd { 0x0100 } else { 0x0000 };
-    let mut packet = ByteBuf::with_capacity(512);
-    packet.extend_from_slice(&id.to_be_bytes());
-    packet.extend_from_slice(&flags.to_be_bytes());
-    packet.extend_from_slice(&1u16.to_be_bytes());
-    packet.extend_from_slice(&0u16.to_be_bytes());
-    packet.extend_from_slice(&0u16.to_be_bytes());
+    let mut packet = ByteBuf::with_capacity_in(512, crate::mem::allocator())?;
+    packet.extend_from_slice(&id.to_be_bytes())?;
+    packet.extend_from_slice(&flags.to_be_bytes())?;
+    packet.extend_from_slice(&1u16.to_be_bytes())?;
+    packet.extend_from_slice(&0u16.to_be_bytes())?;
+    packet.extend_from_slice(&0u16.to_be_bytes())?;
     let arcount: u16 = if max_udp_size > 0 { 1 } else { 0 };
-    packet.extend_from_slice(&arcount.to_be_bytes());
+    packet.extend_from_slice(&arcount.to_be_bytes())?;
 
     for label in &labels {
-        let unescaped = unescape_label(label);
+        let unescaped = unescape_label(label)?;
         if unescaped.len() > 63 {
             return Err(ARES_EBADNAME.into());
         }
-        packet.push(unescaped.len() as u8);
-        packet.extend_from_slice(&unescaped);
+        packet.push(unescaped.len() as u8)?;
+        packet.extend_from_slice(&unescaped)?;
     }
-    packet.push(0);
-    packet.extend_from_slice(&(qtype as u16).to_be_bytes());
-    packet.extend_from_slice(&(dnsclass as u16).to_be_bytes());
+    packet.push(0)?;
+    packet.extend_from_slice(&(qtype as u16).to_be_bytes())?;
+    packet.extend_from_slice(&(dnsclass as u16).to_be_bytes())?;
 
     if max_udp_size > 0 {
-        packet.push(0);
-        packet.extend_from_slice(&41u16.to_be_bytes());
-        packet.extend_from_slice(&max_udp_size.to_be_bytes());
-        packet.extend_from_slice(&0u32.to_be_bytes());
-        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.push(0)?;
+        packet.extend_from_slice(&41u16.to_be_bytes())?;
+        packet.extend_from_slice(&max_udp_size.to_be_bytes())?;
+        packet.extend_from_slice(&0u32.to_be_bytes())?;
+        packet.extend_from_slice(&0u16.to_be_bytes())?;
     }
 
     Ok(packet)
 }
 
 /// Decode a presentation-form label: `\.` escapes and `\DDD` numeric escapes.
-fn unescape_label(label: &str) -> ByteBuf {
-    let mut result = ByteBuf::with_capacity(label.len());
+fn unescape_label(label: &str) -> Result<ByteBuf, AresError> {
+    let mut result = ByteBuf::with_capacity_in(label.len(), crate::mem::allocator())?;
     let bytes = label.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             if i + 3 < bytes.len() && bytes[i+1].is_ascii_digit() && bytes[i+2].is_ascii_digit() && bytes[i+3].is_ascii_digit() {
                 let val = (bytes[i+1] - b'0') as u16 * 100 + (bytes[i+2] - b'0') as u16 * 10 + (bytes[i+3] - b'0') as u16;
-                result.push(val as u8);
+                result.push(val as u8)?;
                 i += 4;
             } else {
-                result.push(bytes[i+1]);
+                result.push(bytes[i+1])?;
                 i += 2;
             }
         } else {
-            result.push(bytes[i]);
+            result.push(bytes[i])?;
             i += 1;
         }
     }
-    result
+    Ok(result)
 }
 
-pub(crate) fn rdns_name(ip: IpAddr) -> crate::mem::String {
+pub(crate) fn rdns_name(ip: IpAddr) -> Result<crate::mem::String, AresError> {
     use std::fmt::Write;
-    let mut out = crate::mem::String::new();
+    let mut out = crate::mem::String::new_in(crate::mem::allocator());
     match ip {
         IpAddr::V4(v4) => {
             for byte in v4.octets().iter().rev() {
-                let _ = write!(out, "{byte}.");
+                write!(out, "{byte}.").map_err(|_| ARES_ENOMEM)?;
             }
-            out.push_str("in-addr.arpa");
+            out.push_str("in-addr.arpa")?;
         }
         // IPv6 nibbles are emitted low nibble first.
         IpAddr::V6(v6) => {
             for byte in v6.octets().iter().rev() {
-                let _ = write!(out, "{:x}.{:x}.", byte & 0x0f, byte >> 4);
+                write!(out, "{:x}.{:x}.", byte & 0x0f, byte >> 4).map_err(|_| ARES_ENOMEM)?;
             }
-            out.push_str("ip6.arpa");
+            out.push_str("ip6.arpa")?;
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

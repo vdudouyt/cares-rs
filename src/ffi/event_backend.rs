@@ -210,7 +210,8 @@ fn apply_to_registry(registry: &mut HashMap<RawFd, Registered>, changes: &Intere
 
 fn wait_poll(registry: &HashMap<RawFd, Registered>, wake: &WakePipe, timeout_ms: i32) -> Ready {
     let wake_fd = wake.read_fd();
-    let borrowed: Vec<(RawFd, BorrowedFd<'_>, PollFlags)> = std::iter::once((wake_fd, borrow(wake_fd), PollFlags::IN))
+    let borrowed: Vec<(RawFd, BorrowedFd<'_>, PollFlags)> = crate::mem::collect_vec(
+        std::iter::once((wake_fd, borrow(wake_fd), PollFlags::IN))
         .chain(registry.iter().map(|(&fd, r)| {
             let mut flags = PollFlags::empty();
             if r.read {
@@ -220,13 +221,14 @@ fn wait_poll(registry: &HashMap<RawFd, Registered>, wake: &WakePipe, timeout_ms:
                 flags |= PollFlags::OUT;
             }
             (fd, borrow(fd), flags)
-        }))
-        .collect();
-    let mut pollfds: Vec<PollFd<'_>> = borrowed.iter().map(|(_, b, flags)| PollFd::new(b, *flags)).collect();
+        }))).unwrap_or_else(|_| crate::mem::empty_vec());
+    let mut pollfds: Vec<PollFd<'_>> = crate::mem::collect_vec(
+        borrowed.iter().map(|(_, b, flags)| PollFd::new(b, *flags)),
+    ).unwrap_or_else(|_| crate::mem::empty_vec());
     let ts = timespec(timeout_ms);
     let _ = poll(&mut pollfds, Some(&ts));
 
-    let mut ready = Ready { events: crate::mem::Vec::new(), woke: false };
+    let mut ready = Ready { events: crate::mem::Vec::new_in(crate::mem::allocator()), woke: false };
     for ((fd, _, _), p) in borrowed.iter().zip(&pollfds) {
         let revents = p.revents();
         if revents.is_empty() {
@@ -239,7 +241,7 @@ fn wait_poll(registry: &HashMap<RawFd, Registered>, wake: &WakePipe, timeout_ms:
         // Errors/hangups wake both interests so a failed connect and a dead
         // read socket are driven without waiting for the timeout arm.
         let broken = revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
-        ready.events.push(fd_event(*fd, broken || revents.contains(PollFlags::IN), broken || revents.contains(PollFlags::OUT)));
+        let _ = ready.events.push(fd_event(*fd, broken || revents.contains(PollFlags::IN), broken || revents.contains(PollFlags::OUT)));
     }
     ready
 }
@@ -316,7 +318,7 @@ impl EpollSet {
             }
         }
         let ts = timespec(timeout_ms);
-        let mut ready = Ready { events: crate::mem::Vec::new(), woke: false };
+        let mut ready = Ready { events: crate::mem::Vec::new_in(crate::mem::allocator()), woke: false };
 
         let mut buf: [std::mem::MaybeUninit<epoll::Event>; 64] = std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
         let Ok((events, _)) = epoll::wait(&self.epfd, &mut buf, Some(&ts)) else { return ready };
@@ -329,7 +331,7 @@ impl EpollSet {
                 continue;
             }
             let broken = flags.intersects(epoll::EventFlags::ERR | epoll::EventFlags::HUP);
-            ready.events.push(fd_event(fd, broken || flags.contains(epoll::EventFlags::IN), broken || flags.contains(epoll::EventFlags::OUT)));
+            let _ = ready.events.push(fd_event(fd, broken || flags.contains(epoll::EventFlags::IN), broken || flags.contains(epoll::EventFlags::OUT)));
         }
         ready
     }
@@ -384,7 +386,7 @@ mod tests {
     }
 
     fn ready(backend: &mut Backend, wake: &WakePipe, ms: i32) -> Vec<i32> {
-        let mut fds: Vec<i32> = backend.wait(wake, ms).events.iter().map(|e| e.fd).collect();
+        let mut fds: Vec<i32> = crate::mem::collect_vec(backend.wait(wake, ms).events.iter().map(|e| e.fd)).unwrap();
         fds.sort_unstable();
         fds
     }
@@ -465,18 +467,17 @@ mod tests {
         let mut epoll = Backend::new(ARES_EVSYS_EPOLL);
         let mut poll = Backend::new(ARES_EVSYS_POLL);
         for round in 0..300usize {
-            let socks: Vec<UdpSocket> = (0..4).map(|_| readable_socket()).collect();
-            let updates: Vec<InterestUpdate> = socks
+            let socks: Vec<UdpSocket> = crate::mem::collect_vec((0..4).map(|_| readable_socket())).unwrap();
+            let updates: Vec<InterestUpdate> = crate::mem::collect_vec(socks
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| (i + round) % 3 != 0)
-                .map(|(i, s)| upd(s.as_raw_fd(), (round * 10 + i) as u64 + 1, (i + round) % 2 != 0, (i + round) % 2 == 0))
-                .collect();
-            let removed: Vec<(i32, u64)> = updates.iter().map(|u| (u.fd, u.generation)).collect();
-            epoll.apply(changes(updates.clone(), vec![]));
+                .map(|(i, s)| upd(s.as_raw_fd(), (round * 10 + i) as u64 + 1, (i + round) % 2 != 0, (i + round) % 2 == 0))).unwrap();
+            let removed: Vec<(i32, u64)> = crate::mem::collect_vec(updates.iter().map(|u| (u.fd, u.generation))).unwrap();
+            epoll.apply(changes(updates.clone_in(crate::mem::allocator()).unwrap(), vec![]));
             poll.apply(changes(updates, vec![]));
             assert_eq!(ready(&mut epoll, &wake, 200), ready(&mut poll, &wake, 200), "round {round}: epoll and poll disagree");
-            epoll.apply(changes(vec![], removed.clone()));
+            epoll.apply(changes(vec![], removed.clone_in(crate::mem::allocator()).unwrap()));
             poll.apply(changes(vec![], removed));
         }
     }
@@ -503,8 +504,8 @@ mod tests {
     fn more_ready_fds_than_one_wait_returns() {
         let (wake, _sender) = WakePipe::new().unwrap();
         let mut backend = Backend::new(ARES_EVSYS_EPOLL);
-        let socks: Vec<UdpSocket> = (0..200).map(|_| readable_socket()).collect();
-        let updates = socks.iter().enumerate().map(|(i, s)| upd(s.as_raw_fd(), i as u64 + 1, true, false)).collect();
+        let socks: Vec<UdpSocket> = crate::mem::collect_vec((0..200).map(|_| readable_socket())).unwrap();
+        let updates = crate::mem::collect_vec(socks.iter().enumerate().map(|(i, s)| upd(s.as_raw_fd(), i as u64 + 1, true, false))).unwrap();
         backend.apply(changes(updates, vec![]));
         let mut seen = crate::mem::HashSet::new();
         for _ in 0..50 {

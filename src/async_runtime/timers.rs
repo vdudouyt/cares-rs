@@ -1,13 +1,18 @@
 //! Indexed min-heap: fallible admission, allocation-free expiry/cancellation.
 use std::task::Waker;
 use std::time::Instant;
-use crate::mem::{FallibleVec, NoMemory};
+use crate::mem::{Vec, NoMemory};
 
 struct Entry { when: Instant, id: usize, waker: Waker }
 impl Entry { fn key(&self) -> (Instant, usize) { (self.when, self.id) } }
 
-#[derive(Default)]
-pub(super) struct Timers { heap: FallibleVec<Entry>, positions: FallibleVec<(usize, usize)> }
+pub(super) struct Timers { heap: Vec<Entry>, positions: Vec<(usize, usize)> }
+
+impl Default for Timers {
+    fn default() -> Self {
+        Self { heap: crate::mem::empty_vec(), positions: crate::mem::empty_vec() }
+    }
+}
 
 impl Timers {
     pub(super) fn deadline(&self) -> Option<Instant> { self.heap.first().map(|e| e.when) }
@@ -22,16 +27,21 @@ impl Timers {
         self.heap.reserve(1)?;
         let index = self.heap.len();
         // Both containers have capacity; publishing this entry cannot allocate.
-        let _ = self.positions.push((id, index));
-        let _ = self.heap.push(Entry { when, id, waker: waker.clone() });
+        if self.positions.push((id, index)).is_err() {
+            return Err(NoMemory);
+        }
+        if self.heap.push(Entry { when, id, waker: waker.clone() }).is_err() {
+            let _ = self.positions.pop();
+            return Err(NoMemory);
+        }
         self.up(index);
         Ok(None)
     }
 
     pub(super) fn remove(&mut self, id: usize) -> Option<Waker> {
         let at = self.position(id)?;
-        let (_, index) = self.positions.swap_remove(at);
-        let removed = self.heap.swap_remove(index);
+        let Ok((_, index)) = self.positions.swap_remove(at) else { return None };
+        let Ok(removed) = self.heap.swap_remove(index) else { return None };
         if index < self.heap.len() {
             let moved = self.heap[index].id;
             self.set_position(moved, index);

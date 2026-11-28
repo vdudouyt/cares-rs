@@ -34,7 +34,7 @@ pub struct AsyncSocket {
 
 impl AsyncSocket {
     pub(super) fn new(sock: Rc<dyn Socket>, reactor: &Rc<Reactor>) -> Result<Rc<Self>, crate::mem::NoMemory> {
-        let source = reactor.insert_io(sock.as_raw_fd());
+        let source = reactor.insert_io(sock.as_raw_fd())?;
         crate::mem::rc(AsyncSocket { source, reactor: reactor.clone(), read_tick: Cell::new(None), sock })
     }
 
@@ -67,10 +67,10 @@ impl AsyncSocket {
     pub(crate) fn read_stream(&self, out: &mut ByteBuf) -> io::Result<Option<usize>> {
         self.read_tick.set(Some(self.reactor.ticker()));
         self.reactor.with_scratch(|scratch| {
-            ensure_scratch(scratch);
+            ensure_scratch(scratch)?;
             match self.sock.recv(scratch) {
                 Ok(n) => {
-                    out.extend_from_slice(&scratch[..n]);
+                    out.extend_from_slice(&scratch[..n]).map_err(|_| io::ErrorKind::OutOfMemory)?;
                     Ok(Some(n))
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
@@ -85,9 +85,9 @@ impl AsyncSocket {
     pub(crate) fn read_datagram(&self) -> io::Result<Option<ByteBuf>> {
         self.read_tick.set(Some(self.reactor.ticker()));
         self.reactor.with_scratch(|scratch| {
-            ensure_scratch(scratch);
+            ensure_scratch(scratch)?;
             match self.sock.recv(scratch) {
-                Ok(n) => Ok(Some(ByteBuf::from_slice(&scratch[..n]))),
+                Ok(n) => Ok(Some(ByteBuf::from_slice_in(&scratch[..n], crate::mem::allocator()).map_err(|_| io::ErrorKind::OutOfMemory)?)),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
                 Err(e) => Err(e),
             }
@@ -169,10 +169,11 @@ impl Drop for AsyncSocket {
 }
 
 /// Grow the receive scratch to 64 KB on first use.
-fn ensure_scratch(scratch: &mut ByteBuf) {
+fn ensure_scratch(scratch: &mut ByteBuf) -> io::Result<()> {
     if scratch.is_empty() {
-        scratch.resize(65_535, 0);
+        scratch.resize(65_535, 0).map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -231,7 +232,7 @@ mod tests {
         let mut rd = Box::pin(a.writable());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(rd.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(r.interests(), vec![(11, true)]);
+        assert_eq!(r.interests().as_slice(), &[(11, true)]);
         drop(rd);
         drop(a);
         assert!(r.interests().is_empty());

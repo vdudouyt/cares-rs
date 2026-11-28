@@ -209,7 +209,7 @@ impl Drop for Conn {
         let retired = match (&self.wire, &self.udp_lease) {
             (Wire::Shared(c, tag), _) => {
                 c.borrow_mut().release(*tag);
-                crate::mem::Vec::new()
+                crate::mem::Vec::new_in(crate::mem::allocator())
             }
             (Wire::SharedUdp(c, tag), Some(lease)) => {
                 c.borrow_mut().release(*tag);
@@ -223,7 +223,7 @@ impl Drop for Conn {
             }
             (Wire::SharedUdp(c, tag), None) => {
                 c.borrow_mut().release(*tag);
-                crate::mem::Vec::new()
+                crate::mem::Vec::new_in(crate::mem::allocator())
             }
         };
         // Drop retired handles after the pool borrow ends so socket close

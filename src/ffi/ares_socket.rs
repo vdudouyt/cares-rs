@@ -168,7 +168,6 @@ pub(crate) struct ExFuncs {
 }
 
 /// The per-channel socket settings applied to each freshly created fd.
-#[derive(Clone)]
 pub(crate) struct SocketConfig {
     pub send_buf: c_int,
     pub recv_buf: c_int,
@@ -182,6 +181,22 @@ pub(crate) struct SocketConfig {
     pub pending_write_arg: *mut c_void,
 }
 
+impl SocketConfig {
+    pub(crate) fn try_clone(&self) -> Result<Self, crate::mem::NoMemory> {
+        Ok(SocketConfig {
+            send_buf: self.send_buf,
+            recv_buf: self.recv_buf,
+            local_ip4: self.local_ip4,
+            local_ip6: self.local_ip6,
+            local_dev: self.local_dev.clone_in(crate::mem::allocator())?,
+            sock_state_cb: self.sock_state_cb,
+            sock_state_cb_data: self.sock_state_cb_data,
+            pending_write_cb: self.pending_write_cb,
+            pending_write_arg: self.pending_write_arg,
+        })
+    }
+}
+
 impl Default for SocketConfig {
     fn default() -> Self {
         SocketConfig {
@@ -189,7 +204,7 @@ impl Default for SocketConfig {
             recv_buf: 0,
             local_ip4: 0,
             local_ip6: [0; 16],
-            local_dev: String::new(),
+            local_dev: String::new_in(crate::mem::allocator()),
             sock_state_cb: None,
             sock_state_cb_data: std::ptr::null_mut(),
             pending_write_cb: None,
@@ -280,7 +295,6 @@ fn default_setsockopt(fd: ares_socket_t, opt: c_uint, value: &[u8]) -> c_int {
 
 /// The channel's socket source: the user-replaceable C function table, implementing
 /// `SocketFactory` so the engine never sees the table or `user_data`.
-#[derive(Clone)]
 pub struct CSocketFactory {
     funcs: AresSocketFunctions,
     user_data: *mut c_void,
@@ -297,6 +311,22 @@ pub struct CSocketFactory {
     custom: bool,
     /// Socket-option / local-bind / state-callback settings, copied by every rebuild.
     socket: SocketConfig,
+}
+
+impl CSocketFactory {
+    pub(crate) fn try_clone(&self) -> Result<Self, crate::mem::NoMemory> {
+        Ok(Self {
+            funcs: self.funcs.clone(),
+            user_data: self.user_data,
+            create_cb: self.create_cb,
+            create_arg: self.create_arg,
+            config_cb: self.config_cb,
+            config_arg: self.config_arg,
+            ex: self.ex,
+            custom: self.custom,
+            socket: self.socket.try_clone()?,
+        })
+    }
 }
 
 impl Default for CSocketFactory {
@@ -459,7 +489,7 @@ impl CSocketFactory {
             config_arg: prev.config_arg,
             ex: None,
             custom: true,
-            socket: prev.socket.clone(),
+            socket: prev.socket.try_clone()?,
         })
     }
 
@@ -479,7 +509,7 @@ impl CSocketFactory {
             config_arg: prev.config_arg,
             ex: Some(ex),
             custom: true,
-            socket: prev.socket.clone(),
+            socket: prev.socket.try_clone()?,
         })
     }
 
@@ -508,7 +538,7 @@ impl CSocketFactory {
             config_arg: self.config_arg,
             ex: self.ex,
             custom: self.custom,
-            socket: self.socket.clone(),
+            socket: self.socket.try_clone()?,
         })
     }
 
@@ -522,7 +552,7 @@ impl CSocketFactory {
             config_arg: arg,
             ex: self.ex,
             custom: self.custom,
-            socket: self.socket.clone(),
+            socket: self.socket.try_clone()?,
         })
     }
 
@@ -633,8 +663,8 @@ impl CSocketFactory {
         }
         if !self.socket.local_dev.is_empty() {
             // The option value is a C string: include the trailing NUL in val_size.
-            let mut device = crate::mem::ByteBuf::from_slice(self.socket.local_dev.as_bytes());
-            device.push(0);
+            let mut device = crate::mem::Vec::from_slice_in(self.socket.local_dev.as_bytes(), crate::mem::allocator()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            device.push(0).map_err(|_| io::ErrorKind::OutOfMemory)?;
             // Device-bind failure is ignored, matching prior c-ares behavior.
             let _ = self.setsockopt(fd, ARES_SOCKET_OPT_BIND_DEVICE, &device);
         }

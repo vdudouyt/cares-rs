@@ -31,7 +31,7 @@ enum SlabEntry<T> { Occupied(T), Vacant(Option<usize>) }
 
 impl<T> Default for Slab<T> {
     fn default() -> Self {
-        Slab { entries: Vec::new(), free: None }
+        Slab { entries: Vec::new_in(crate::mem::allocator()), free: None }
     }
 }
 
@@ -41,18 +41,18 @@ impl<T> Slab<T> {
         self.free.unwrap_or(self.entries.len())
     }
 
-    pub(crate) fn insert(&mut self, value: T) -> usize {
+    pub(crate) fn insert(&mut self, value: T) -> Result<usize, crate::mem::NoMemory> {
         match self.free {
             Some(key) => {
                 if let Some(slot) = self.entries.get_mut(key) {
                     if let SlabEntry::Vacant(next) = slot { self.free = *next; }
                     *slot = SlabEntry::Occupied(value);
                 }
-                key
+                Ok(key)
             }
             None => {
-                self.entries.push(SlabEntry::Occupied(value));
-                self.entries.len() - 1
+                self.entries.push(SlabEntry::Occupied(value))?;
+                Ok(self.entries.len() - 1)
             }
         }
     }
@@ -122,8 +122,11 @@ impl Direction {
                 i
             }
             None => {
+                let Ok(slot) = self.wakers.insert(Some(waker.clone())) else {
+                    return (usize::MAX, false, replaced);
+                };
                 self.live += 1;
-                self.wakers.insert(Some(waker.clone()))
+                slot
             }
         };
         (slot, !was_waiting && self.has_waiters(), replaced)
@@ -145,7 +148,7 @@ impl Direction {
         let was_waiting = self.has_waiters();
         for slot in self.wakers.iter_mut() {
             if let Some(w) = slot.take() {
-                out.push(w);
+                let _ = out.push(w);
             }
         }
         self.live = 0;
@@ -186,11 +189,20 @@ pub struct InterestUpdate {
 
 /// What changed since the host last asked: sources that were dropped, and
 /// sources whose interest differs from (or may differ from) what it was.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct InterestChanges {
     /// `(fd, generation)` of every dropped source.
     pub removed: crate::mem::Vec<(i32, u64)>,
     pub updates: crate::mem::Vec<InterestUpdate>,
+}
+
+impl Default for InterestChanges {
+    fn default() -> Self {
+        Self {
+            removed: crate::mem::empty_vec(),
+            updates: crate::mem::empty_vec(),
+        }
+    }
 }
 
 pub(super) struct Reactor {
@@ -226,9 +238,9 @@ impl Reactor {
             next_generation: Cell::new(0),
             by_fd: RefCell::new(HashMap::new()),
             tracking: Cell::new(false),
-            dirty: RefCell::new(crate::mem::Vec::new()),
-            removed: RefCell::new(crate::mem::Vec::new()),
-            scratch: Cell::new(ByteBuf::new()),
+            dirty: RefCell::new(crate::mem::Vec::new_in(crate::mem::allocator())),
+            removed: RefCell::new(crate::mem::Vec::new_in(crate::mem::allocator())),
+            scratch: Cell::new(Vec::new_in(crate::mem::allocator())),
         })
     }
 
@@ -251,15 +263,21 @@ impl Reactor {
         self.ticker.get()
     }
 
-    pub(crate) fn insert_io(&self, fd: i32) -> Source {
+    pub(crate) fn insert_io(&self, fd: i32) -> Result<Source, crate::mem::NoMemory> {
         let mut sources = self.sources.borrow_mut();
         let generation = self.next_generation.get().wrapping_add(1);
         self.next_generation.set(generation);
         let key = sources.vacant_key();
         let source = Source { fd, key, generation };
-        sources.insert(SourceState { id: source, dirty: Cell::new(false), state: RefCell::default() });
-        self.by_fd.borrow_mut().entry(fd).or_default().push(key);
-        source
+        sources.insert(SourceState { id: source, dirty: Cell::new(false), state: RefCell::default() })?;
+        let mut by_fd = self.by_fd.borrow_mut();
+        let keys = by_fd.entry(fd).or_insert_with(crate::mem::empty_vec);
+        if keys.push(key).is_err() {
+            drop(by_fd);
+            self.sources.borrow_mut().remove(key);
+            return Err(crate::mem::NoMemory);
+        }
+        Ok(source)
     }
 
     fn source(&self, id: Source) -> Option<Ref<'_, SourceState>> {
@@ -292,7 +310,7 @@ impl Reactor {
             }
         }
         if removed.is_some() && self.tracking.get() {
-            self.removed.borrow_mut().push((source.fd, source.generation));
+            let _ = self.removed.borrow_mut().push((source.fd, source.generation));
         }
         // Waker drops (and any socket they keep alive) run with no borrow live.
         drop(removed);
@@ -302,7 +320,7 @@ impl Reactor {
     /// first waiter or lost its last one).
     fn interest_changed(&self, source: &SourceState) {
         if self.tracking.get() && !source.dirty.replace(true) {
-            self.dirty.borrow_mut().push(source.id.key);
+            let _ = self.dirty.borrow_mut().push(source.id.key);
         }
     }
 
@@ -319,22 +337,25 @@ impl Reactor {
     /// their interest *now* (an off-then-on blip inside one turn reads as
     /// unchanged), plus the sources dropped since. O(changes), not O(sources).
     pub fn take_interest_changes(&self) -> InterestChanges {
-        let removed = std::mem::take(&mut *self.removed.borrow_mut());
-        let keys = std::mem::take(&mut *self.dirty.borrow_mut());
+        let removed = std::mem::replace(&mut *self.removed.borrow_mut(), crate::mem::empty_vec());
+        let keys = std::mem::replace(&mut *self.dirty.borrow_mut(), crate::mem::empty_vec());
         let sources = self.sources.borrow();
-        let mut updates = crate::mem::Vec::with_capacity(keys.len());
+        let mut updates = crate::mem::Vec::with_capacity_in(keys.len(), crate::mem::allocator())
+            .unwrap_or_else(|_| crate::mem::empty_vec());
         for key in keys.into_iter() {
             let Some(source) = sources.get(key) else { continue };
             if !source.dirty.replace(false) {
                 continue; // already reported (a stale or duplicate key)
             }
             let state = source.state.borrow();
-            updates.push(InterestUpdate {
+            if updates.push(InterestUpdate {
                 fd: source.id.fd,
                 generation: source.id.generation,
                 read: state[READ].has_waiters(),
                 write: state[WRITE].has_waiters(),
-            });
+            }).is_err() {
+                break;
+            }
         }
         InterestChanges { removed, updates }
     }
@@ -347,7 +368,7 @@ impl Reactor {
     pub fn set_ready_fds_with(&self, ready: impl Fn(i32, bool) -> bool) {
         let tick = self.ticker.get().wrapping_add(1);
         self.ticker.set(tick);
-        let mut wake = Vec::new();
+        let mut wake = Vec::new_in(crate::mem::allocator());
         for source in self.sources.borrow().iter() {
             let mut state = source.state.borrow_mut();
             for (dir, d) in state.iter_mut().enumerate() {
@@ -370,7 +391,7 @@ impl Reactor {
     pub fn set_ready_fds(&self, events: impl IntoIterator<Item = (i32, bool, bool)>) {
         let tick = self.ticker.get().wrapping_add(1);
         self.ticker.set(tick);
-        let mut wake = Vec::new();
+        let mut wake = Vec::new_in(crate::mem::allocator());
         {
             let by_fd = self.by_fd.borrow();
             let sources = self.sources.borrow();
@@ -408,12 +429,14 @@ impl Reactor {
 
     /// Every `(fd, wants_write)` some live [`Ready`] is waiting on.
     pub fn interests(&self) -> crate::mem::Vec<(i32, bool)> {
-        let mut out = crate::mem::Vec::new();
+        let mut out = crate::mem::Vec::new_in(crate::mem::allocator());
         for source in self.sources.borrow().iter() {
             let state = source.state.borrow();
             for (dir, d) in state.iter().enumerate() {
                 if d.has_waiters() {
-                    out.push((source.id.fd, dir == WRITE));
+                    if out.push((source.id.fd, dir == WRITE)).is_err() {
+                        return out;
+                    }
                 }
             }
         }
@@ -447,7 +470,7 @@ impl Reactor {
     /// Run `f` with the shared receive scratch, taken out for the call so a
     /// re-entrant socket callback never finds it borrowed.
     pub(crate) fn with_scratch<R>(&self, f: impl FnOnce(&mut ByteBuf) -> R) -> R {
-        let mut scratch = self.scratch.take();
+        let mut scratch = self.scratch.replace(crate::mem::empty_vec());
         let r = f(&mut scratch);
         self.scratch.set(scratch);
         r
@@ -600,7 +623,7 @@ mod tests {
     #[test]
     fn ready_completes_only_after_a_newer_event() {
         let r = Reactor::new().unwrap();
-        let src = r.insert_io(7);
+        let src = r.insert_io(7).unwrap();
         let (count, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut rd, &w).is_pending());
@@ -620,7 +643,7 @@ mod tests {
     #[test]
     fn ready_registered_after_event_waits_for_next_turn() {
         let r = Reactor::new().unwrap();
-        let src = r.insert_io(7);
+        let src = r.insert_io(7).unwrap();
         let (_c, w) = counter();
         let mut first = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut first, &w).is_pending());
@@ -634,7 +657,7 @@ mod tests {
     #[test]
     fn dropping_waiters_clears_interest_and_deadline() {
         let r = Reactor::new().unwrap();
-        let src = r.insert_io(9);
+        let src = r.insert_io(9).unwrap();
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, WRITE));
         let mut t = Box::pin(Timer::at(&r, Instant::now() + Duration::from_secs(60)));
@@ -669,7 +692,7 @@ mod tests {
     #[test]
     fn one_event_wakes_every_waiter_on_a_shared_fd() {
         let r = Reactor::new().unwrap();
-        let src = r.insert_io(4);
+        let src = r.insert_io(4).unwrap();
         let (ca, wa) = counter();
         let (cb, wb) = counter();
         let mut a = Box::pin(Ready::new(r.clone(), src, READ));
@@ -684,7 +707,7 @@ mod tests {
     #[test]
     fn removed_source_reports_no_interest() {
         let r = Reactor::new().unwrap();
-        let src = r.insert_io(3);
+        let src = r.insert_io(3).unwrap();
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut rd, &w).is_pending());
@@ -695,7 +718,7 @@ mod tests {
     #[test]
     fn set_ready_fds_wakes_only_the_named_fd_and_direction() {
         let r = Reactor::new().unwrap();
-        let (a, b) = (r.insert_io(5), r.insert_io(6));
+        let (a, b) = (r.insert_io(5).unwrap(), r.insert_io(6).unwrap());
         let (ca, wa) = counter();
         let (cb, wb) = counter();
         let mut ra = Box::pin(Ready::new(r.clone(), a, READ));
@@ -717,7 +740,7 @@ mod tests {
     #[test]
     fn change_log_is_off_until_enabled() {
         let r = Reactor::new().unwrap();
-        let src = r.insert_io(3);
+        let src = r.insert_io(3).unwrap();
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut rd, &w).is_pending());
@@ -731,7 +754,7 @@ mod tests {
     fn change_log_reports_current_interest_once() {
         let r = Reactor::new().unwrap();
         r.enable_change_tracking();
-        let src = r.insert_io(8);
+        let src = r.insert_io(8).unwrap();
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
         let mut wr = Box::pin(Ready::new(r.clone(), src, WRITE));
@@ -764,7 +787,7 @@ mod tests {
     #[test]
     fn enabling_the_log_reports_existing_sources() {
         let r = Reactor::new().unwrap();
-        let src = r.insert_io(2);
+        let src = r.insert_io(2).unwrap();
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut rd, &w).is_pending());
@@ -776,9 +799,9 @@ mod tests {
     #[test]
     fn recycled_fd_number_gets_a_new_generation() {
         let r = Reactor::new().unwrap();
-        let first = r.insert_io(4);
+        let first = r.insert_io(4).unwrap();
         r.remove_io(&first);
-        let second = r.insert_io(4);
+        let second = r.insert_io(4).unwrap();
         assert_ne!(first.generation, second.generation);
     }
 
@@ -786,13 +809,13 @@ mod tests {
     fn stale_source_and_waiter_cannot_modify_reused_slot() {
         let r = Reactor::new().unwrap();
         r.enable_change_tracking();
-        let first = r.insert_io(4);
+        let first = r.insert_io(4).unwrap();
         let mut old_waiter = Box::pin(Ready::new(r.clone(), first, READ));
         let (_, waker) = counter();
         assert!(poll(&mut old_waiter, &waker).is_pending());
         r.remove_io(&first);
 
-        let second = r.insert_io(4);
+        let second = r.insert_io(4).unwrap();
         assert_eq!(first.key, second.key, "exercise slot reuse as well as fd reuse");
         let mut waiter = Box::pin(Ready::new(r.clone(), second, READ));
         assert!(poll(&mut waiter, &waker).is_pending());
@@ -819,30 +842,28 @@ mod tests {
         let ready_fds: i32 = 200;
         let r = Reactor::new().unwrap();
         let (_c, w) = counter();
-        let held: Vec<_> = (0..sources)
+        let held: Vec<_> = crate::mem::collect_vec((0..sources)
             .map(|fd| {
-                let src = r.insert_io(fd);
+                let src = r.insert_io(fd).unwrap();
                 let mut f = Box::pin(Ready::new(r.clone(), src, READ));
                 assert!(poll(&mut f, &w).is_pending());
                 (src, f)
-            })
-            .collect();
-        let events: Vec<(i32, bool, bool)> = (0..ready_fds).map(|fd| (fd, true, false)).collect();
+            })).unwrap();
+        let events: Vec<(i32, bool, bool)> = crate::mem::collect_vec((0..ready_fds).map(|fd| (fd, true, false))).unwrap();
 
         let started = Instant::now();
         r.set_ready_fds_with(|fd, wr| !wr && events.iter().any(|e| e.0 == fd));
         let scanning = started.elapsed();
         drop(held);
 
-        let held: Vec<_> = (0..sources)
+        let held: Vec<_> = crate::mem::collect_vec((0..sources)
             .map(|fd| {
-                let src = r.insert_io(100_000 + fd);
+                let src = r.insert_io(100_000 + fd).unwrap();
                 let mut f = Box::pin(Ready::new(r.clone(), src, READ));
                 assert!(poll(&mut f, &w).is_pending());
                 (src, f)
-            })
-            .collect();
-        let events: Vec<(i32, bool, bool)> = (0..ready_fds).map(|fd| (100_000 + fd, true, false)).collect();
+            })).unwrap();
+        let events: Vec<(i32, bool, bool)> = crate::mem::collect_vec((0..ready_fds).map(|fd| (100_000 + fd, true, false))).unwrap();
         let started = Instant::now();
         r.set_ready_fds(events);
         let indexed = started.elapsed();
@@ -915,7 +936,7 @@ mod tests {
         for seed in 1..=seeds {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let r = Reactor::new().unwrap();
-            let mut live: Vec<Live> = Vec::new();
+            let mut live: Vec<Live> = Vec::new_in(crate::mem::allocator());
             let mut shadow = Shadow::new();
             let enable_at = rng.next(steps / 6);
 
@@ -928,7 +949,7 @@ mod tests {
                         // A new source; a small fd range forces recycled numbers.
                         let fd = rng.next(6) as i32;
                         if !live.iter().any(|l| l.src.fd == fd) {
-                            live.push(Live { src: r.insert_io(fd), readers: vec![], writers: vec![] });
+                            live.push(Live { src: r.insert_io(fd).unwrap(), readers: vec![], writers: vec![] }).unwrap();
                         }
                     }
                     2 | 3 if !live.is_empty() => {
@@ -937,7 +958,7 @@ mod tests {
                         let dir = rng.next(2);
                         let mut f = Box::pin(Ready::new(r.clone(), l.src, if dir == 0 { READ } else { WRITE }));
                         if f.as_mut().poll(&mut Context::from_waker(&w)).is_pending() {
-                            if dir == 0 { l.readers.push(f) } else { l.writers.push(f) }
+                            if dir == 0 { l.readers.push(f).unwrap() } else { l.writers.push(f).unwrap() }
                         }
                     }
                     4 if !live.is_empty() => {
@@ -949,7 +970,7 @@ mod tests {
                         if !list.is_empty() {
                             let k = rng.next(list.len());
                             if list[k].as_mut().poll(&mut Context::from_waker(&w)).is_ready() {
-                                list.remove(k);
+                                let _ = list.remove(k);
                             }
                         }
                     }
@@ -960,17 +981,17 @@ mod tests {
                         let list = if dir == 0 { &mut l.readers } else { &mut l.writers };
                         if !list.is_empty() {
                             let k = rng.next(list.len());
-                            drop(list.remove(k));
+                            drop(list.remove(k).unwrap());
                         }
                     }
                     6 => {
                         let events: Vec<(i32, bool, bool)> =
-                            (0..1 + rng.next(3)).map(|_| (rng.next(6) as i32, rng.next(2) == 0, rng.next(2) == 0)).collect();
+                            crate::mem::collect_vec((0..1 + rng.next(3)).map(|_| (rng.next(6) as i32, rng.next(2) == 0, rng.next(2) == 0))).unwrap();
                         r.set_ready_fds(events);
                     }
                     7 if !live.is_empty() => {
                         let n = rng.next(live.len());
-                        let l = live.remove(n);
+                        let l = live.remove(n).unwrap();
                         let Live { src, readers, writers } = l;
                         drop(readers);
                         drop(writers);

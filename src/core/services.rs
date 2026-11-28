@@ -78,7 +78,7 @@ impl Services {
                 continue;
             };
 
-            entries.insert((port, protocol), String::from(service_name));
+            entries.insert((port, protocol), crate::mem::string_from(service_name).map_err(|_| crate::mem::NoMemory)?);
         }
 
         Ok(Services { entries })

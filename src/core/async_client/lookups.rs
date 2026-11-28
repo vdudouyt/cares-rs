@@ -16,15 +16,19 @@ impl AsyncClient {
     /// ares_gethostbyaddr: hosts-file reverse lookup, then a single PTR query.
     pub(crate) async fn gethostbyaddr(self, ip: IpAddr, family: c_int) -> HostReply {
         if let Some(lookup) = self.hostsfile().and_then(|h| h.reverse_lookup(ip)) {
-            return (Ok(Hostent::from_lookup(lookup)), 0);
+            return (Hostent::from_lookup(lookup), 0);
         }
 
         if self.servers.is_empty() {
             return (Err(ARES_ENOSERVER.into()), 0);
         }
 
+        let rdns = match rdns_name(ip) {
+            Ok(name) => name,
+            Err(e) => return (Err(e), 0),
+        };
         let payload = match dns_query_payload(
-            &rdns_name(ip),
+            &rdns,
             u32::from(RECORD_TYPE_PTR),
             u32::from(ARES_CLASS_IN),
             self.recursion_desired(),
@@ -70,13 +74,15 @@ impl AsyncClient {
                 return NameinfoReply { status: ARES_EBADFLAGS.into(), node: None, service: None, timeouts: 0 };
             }
             // IP strings never contain NUL; degrade to an empty node if violated.
-            let node = CString::new(format_ip_with_scope(&addr.ip, addr.scope_id, flags)).unwrap_or_default();
+            let node = format_ip_with_scope(&addr.ip, addr.scope_id, flags)
+                .ok()
+                .and_then(|s| CString::new(s.as_bytes()).ok());
             let service = if want_service {
                 get_service_string(&Services::default(), addr.port, flags)
             } else {
                 None
             };
-            return NameinfoReply { status: ARES_SUCCESS.into(), node: Some(node), service, timeouts: 0 };
+            return NameinfoReply { status: ARES_SUCCESS.into(), node, service, timeouts: 0 };
         }
 
         // ares_getnameinfo delegates the host lookup to ares_gethostbyaddr,
@@ -97,8 +103,12 @@ impl AsyncClient {
             return NameinfoReply { status: ARES_ENOSERVER.into(), node: None, service: None, timeouts: 0 };
         }
 
+        let rdns = match rdns_name(addr.ip) {
+            Ok(name) => name,
+            Err(e) => return NameinfoReply { status: e, node: None, service: None, timeouts: 0 },
+        };
         let payload = match dns_query_payload(
-            &rdns_name(addr.ip),
+            &rdns,
             u32::from(RECORD_TYPE_PTR),
             u32::from(ARES_CLASS_IN),
             self.recursion_desired(),
@@ -157,7 +167,10 @@ impl AsyncClient {
         retry_server_error: bool,
     ) -> Delivery {
         let name = match template.query_at(0) {
-            Some((name, _, _)) => String::from_utf8_lossy(name.to_bytes()),
+            Some((name, _, _)) => match crate::mem::string_from_utf8_lossy(name.to_bytes()) {
+                Ok(name) => name,
+                Err(_) => return Delivery::Raw { result: Err(ARES_ENOMEM), timeouts: 0 },
+            },
             None => return Delivery::Raw { result: Err(ARES_EBADQUERY), timeouts: 0 },
         };
         let id = self.shared.next_u16();
@@ -196,8 +209,15 @@ impl AsyncClient {
             Err(status) => return Delivery::Raw { result: Err(status), timeouts: 0 },
         };
         let no_search = alias_found || self.flags & ARES_FLAG_NOSEARCH != 0;
-        let mut plan =
-            SearchPlan::for_search(&search_name, self.config.options.ndots, &self.config.search, no_search);
+        let mut plan = match SearchPlan::for_search(
+            &search_name,
+            self.config.options.ndots,
+            &self.config.search,
+            no_search,
+        ) {
+            Ok(plan) => plan,
+            Err(e) => return Delivery::Raw { result: Err(e.code()), timeouts: 0 },
+        };
         let mut had_nodata = false;
         let mut timeouts: c_int = 0;
         let not_cancelled = Cell::new(false);
@@ -239,8 +259,12 @@ impl AsyncClient {
             let code = last_error.code();
             let iterate = matches!(code, ARES_ENOTFOUND | ARES_ENODATA | ARES_ETIMEOUT)
                 || (retry_server_error && matches!(code, ARES_ESERVFAIL | ARES_EREFUSED | ARES_ENOTIMP));
-            if iterate && plan.advance().is_some() {
-                continue;
+            if iterate {
+                match plan.advance() {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {}
+                    Err(e) => return Delivery::Raw { result: Err(e.code()), timeouts },
+                }
             }
 
             // Finalize: NXDOMAIN after an earlier empty answer reports as ENODATA.
@@ -277,8 +301,8 @@ pub(crate) fn on_host_reply(res: Result<&[u8], AresError>, rtype: u16, family: i
     // the synthetic record rather than panic.
     if is_ptr {
         if let Some(ip) = ip {
-            push_synthetic_ptr(&mut rrs, ip);
+            push_synthetic_ptr(&mut rrs, ip)?;
         }
     }
-    Ok(Hostent::from_parsed(rrs, family))
+    Hostent::from_parsed(rrs, family)
 }

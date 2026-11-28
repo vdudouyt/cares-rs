@@ -85,7 +85,7 @@ impl ChannelData {
     /// ares_dup: deep-clone the factory rather than sharing its `Rc` (duplicated
     /// event channels each have their own thread; `Rc` refcounts aren't atomic).
     pub(crate) fn dup_from(&self) -> Result<Self, crate::core::AresError> {
-        let socket_factory = crate::mem::rc((**self.socket_factory.borrow()).clone())?;
+        let socket_factory = crate::mem::rc((**self.socket_factory.borrow()).try_clone()?)?;
         let rt = Runtime::try_new()?;
         let mut state = self.state.borrow().duplicate(rt.handle())?;
         state.set_socket_factory(crate::mem::rc_factory_rc(socket_factory.clone()));
@@ -126,7 +126,7 @@ impl ChannelData {
                 recv_buf: state.socket_receive_buffer_size,
                 local_ip4: state.local_ip4,
                 local_ip6: state.local_ip6,
-                local_dev: state.local_dev.clone(),
+                local_dev: state.local_dev.clone_in(crate::mem::allocator())?,
                 sock_state_cb: self.sock_state_cb.get(),
                 sock_state_cb_data: self.sock_state_cb_data.get(),
                 pending_write_cb: self.pending_write_cb.get(),
@@ -225,7 +225,7 @@ impl ChannelData {
     }
 
     pub(crate) fn all_poll_fds(&self) -> Vec<(i32, bool)> {
-        self.rt.interests().into_iter().collect()
+        crate::mem::collect_vec(self.rt.interests().into_iter()).unwrap_or_else(|_| crate::mem::empty_vec())
     }
 
     /// Called as the event thread starts: turn on the reactor's change log (the
@@ -511,17 +511,17 @@ pub unsafe extern "C" fn ares_timeout(channel: Channel, maxtv: *mut libc::timeva
 pub unsafe extern "C" fn ares_set_servers(channel: Channel, head: *const ares_addr_node) -> c_int {
     let mut head = head;
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return ARES_ENODATA; };
-    let mut servers = Vec::new();
+    let mut servers = Vec::new_in(crate::mem::allocator());
     while !head.is_null() {
         let node = unsafe { &(*head) };
         match node.family {
             libc::AF_INET => {
                 let oct4 = unsafe { node.addr.addr4 }.s_addr.to_ne_bytes();
-                servers.push(ServerSpec { ip: IpAddr::from(oct4), udp_port: None, tcp_port: None, scope_id: 0 });
+                if servers.push(ServerSpec { ip: IpAddr::from(oct4), udp_port: None, tcp_port: None, scope_id: 0 }).is_err() { return ARES_ENOMEM; }
             }
             libc::AF_INET6 => {
                 let oct16 = unsafe { node.addr.addr6._S6_un._S6_u8 };
-                servers.push(ServerSpec { ip: IpAddr::from(oct16), udp_port: None, tcp_port: None, scope_id: 0 });
+                if servers.push(ServerSpec { ip: IpAddr::from(oct16), udp_port: None, tcp_port: None, scope_id: 0 }).is_err() { return ARES_ENOMEM; }
             }
             _ => {}
         }
@@ -538,7 +538,7 @@ pub unsafe extern "C" fn ares_set_servers(channel: Channel, head: *const ares_ad
 pub unsafe extern "C" fn ares_set_servers_ports(channel: Channel, head: *const AresAddrPortNode) -> c_int {
     let mut head = head;
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return ARES_ENODATA; };
-    let mut servers = Vec::new();
+    let mut servers = Vec::new_in(crate::mem::allocator());
     while !head.is_null() {
         let node = unsafe { &*head };
         let udp_port = normalize_port(node.udp_port as u16);
@@ -546,11 +546,11 @@ pub unsafe extern "C" fn ares_set_servers_ports(channel: Channel, head: *const A
         match node.family {
             libc::AF_INET => {
                 let octets = unsafe { node.addr.addr4.s_addr.to_ne_bytes() };
-                servers.push(ServerSpec { ip: IpAddr::from(octets), udp_port, tcp_port, scope_id: 0 });
+                if servers.push(ServerSpec { ip: IpAddr::from(octets), udp_port, tcp_port, scope_id: 0 }).is_err() { return ARES_ENOMEM; }
             }
             libc::AF_INET6 => {
                 let octets = unsafe { node.addr.addr6._S6_un._S6_u8 };
-                servers.push(ServerSpec { ip: IpAddr::from(octets), udp_port, tcp_port, scope_id: 0 });
+                if servers.push(ServerSpec { ip: IpAddr::from(octets), udp_port, tcp_port, scope_id: 0 }).is_err() { return ARES_ENOMEM; }
             }
             _ => {}
         }
@@ -628,10 +628,16 @@ fn set_servers_csv_str(channeldata: &ChannelData, s: &str) -> c_int {
     // entry whose interface cannot be resolved (unknown name, or a custom
     // table without an if-name adapter) is skipped, keeping the rest of the
     // list, matching c-ares.
-    let mut specs = Vec::with_capacity(parsed.len());
+    let mut specs = match Vec::with_capacity_in(parsed.len(), crate::mem::allocator()) {
+        Ok(specs) => specs,
+        Err(_) => return ARES_ENOMEM,
+    };
     // Clone the handle: the adapter callback may re-enter and replace the
     // factory, so no RefCell borrow may span it.
-    let factory = channeldata.socket_factory.borrow().clone();
+    let factory = match channeldata.socket_factory.borrow().try_clone() {
+        Ok(factory) => factory,
+        Err(_) => return ARES_ENOMEM,
+    };
     for entry in parsed.into_iter() {
         let scope_id = match entry.iface.as_deref() {
             Some(iface) => match factory.if_nametoindex(iface) {
@@ -640,12 +646,14 @@ fn set_servers_csv_str(channeldata: &ChannelData, s: &str) -> c_int {
             },
             None => 0,
         };
-        specs.push(ServerSpec {
+        if specs.push(ServerSpec {
             ip: entry.ip,
             udp_port: entry.port,
             tcp_port: entry.port,
             scope_id,
-        });
+        }).is_err() {
+            return ARES_ENOMEM;
+        }
     }
     channeldata.state.borrow_mut().install_csv_servers(specs).map_or_else(|e| e.code(), |_| ARES_SUCCESS)
 }
@@ -719,7 +727,9 @@ fn set_local_ip6_state(channeldata: &ChannelData, bytes: &[u8]) {
 
 fn set_local_dev_state(channeldata: &ChannelData, name: &str) {
     // Upstream's local_dev_name buffer is 32 bytes including the NUL.
-    let old = std::mem::replace(&mut channeldata.state.borrow_mut().local_dev, name.chars().take(31).collect());
+    let dev = crate::mem::collect_string(name.chars().take(31))
+        .unwrap_or_else(|_| crate::mem::String::new_in(crate::mem::allocator()));
+    let old = std::mem::replace(&mut channeldata.state.borrow_mut().local_dev, dev);
     if channeldata.refresh_socket_config().is_err() { channeldata.state.borrow_mut().local_dev = old; }
 }
 
@@ -765,13 +775,13 @@ pub unsafe extern "C" fn ares_get_servers_csv(channel: *const ChannelData) -> *m
     unsafe { malloc_cstr(csv.as_bytes()) }
 }
 
-fn servers_csv(channeldata: &ChannelData) -> Option<crate::mem::FallibleString> {
+fn servers_csv(channeldata: &ChannelData) -> Option<crate::mem::String> {
     use std::fmt::Write;
     // Snapshot the list and clone the factory handle before either the state or
     // factory RefCell could be borrowed across a re-entrant adapter callback.
-    let servers: Vec<_> = channeldata.state.borrow().server_list().collect();
-    let factory = channeldata.socket_factory.borrow().clone();
-    let mut csv = crate::mem::FallibleString::new();
+    let servers: Vec<_> = crate::mem::collect_vec(channeldata.state.borrow().server_list()).ok()?;
+    let factory = channeldata.socket_factory.borrow().try_clone().ok()?;
+    let mut csv = crate::mem::String::new_in(crate::mem::allocator());
     for (i, (ip, udp_port, _tcp_port, scope)) in servers.into_iter().enumerate() {
         if i != 0 { csv.push_str(",").ok()?; }
         match ip {
@@ -780,7 +790,8 @@ fn servers_csv(channeldata: &ChannelData) -> Option<crate::mem::FallibleString> 
                 match factory.if_indextoname(scope, &mut buf) {
                     Some(name) => {
                         write!(csv, "[{ip}%").ok()?;
-                        csv.push_lossy(name.to_bytes()).ok()?;
+                        let lossy = crate::mem::string_from_utf8_lossy(name.to_bytes()).ok()?;
+                        csv.push_str(&lossy).ok()?;
                         write!(csv, "]:{udp_port}").ok()?;
                     }
                     None => write!(csv, "[{ip}%{scope}]:{udp_port}").ok()?,
@@ -799,7 +810,7 @@ pub unsafe extern "C" fn ares_set_sortlist(channel: Channel, sortstr: *const c_c
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return ARES_ENODATA; };
     let mut state = channeldata.state.borrow_mut();
     if sortstr.is_null() {
-        state.sortlist = Vec::new();
+        state.sortlist = Vec::new_in(crate::mem::allocator());
         // An explicit clear is still an explicit sortlist option: reinit must not
         // repopulate it from resolv.conf, and save_options reports it.
         state.optmask |= ARES_OPT_SORTLIST;

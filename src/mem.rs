@@ -5,12 +5,10 @@
 //! changes the default used by *new* containers; existing containers keep their
 //! original allocator.
 //!
-//! Resolver code uses the infallible `Vec`/`String`/`Rc` wrappers (an allocation
-//! failure aborts, like std). The C boundary uses `FallibleVec`/`FallibleString`
-//! and `boxed` so OOM becomes `ARES_ENOMEM`.
+//! Resolver code uses the fallible `Vec`/`String`/`Rc` collections directly;
+//! allocation failures propagate to the C boundary as `ARES_ENOMEM`.
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::Mutex;
 
 use fallible_collections2 as fc;
 
@@ -103,15 +101,6 @@ pub(crate) unsafe fn rc_unsize<T, U: ?Sized>(
     unsafe { Rc::from_raw_in(coerce(ptr), a) }
 }
 
-/// Coerce a sized box to an unsized box while preserving its allocator.
-pub(crate) unsafe fn box_unsize<T, U: ?Sized>(
-    value: Owned<T>,
-    coerce: impl FnOnce(*mut T) -> *mut U,
-) -> Owned<U> {
-    let (ptr, a) = fc::Box::into_raw_with_allocator(value);
-    unsafe { fc::Box::from_raw_in(coerce(ptr), a) }
-}
-
 pub(crate) fn rc_socket_rc<T>(value: Rc<T>) -> Rc<dyn crate::async_runtime::socket::Socket>
 where T: crate::async_runtime::socket::Socket + 'static {
     unsafe { rc_unsize(value, |p| p as *const dyn crate::async_runtime::socket::Socket) }
@@ -122,6 +111,7 @@ where T: crate::async_runtime::socket::Socket + 'static {
     Ok(rc_socket_rc(rc(value)?))
 }
 
+#[cfg(test)]
 pub(crate) fn rc_factory<T>(value: T) -> Result<Rc<dyn crate::async_runtime::socket::SocketFactory>, NoMemory>
 where T: crate::async_runtime::socket::SocketFactory + 'static {
     Ok(rc_factory_rc(rc(value)?))
@@ -225,303 +215,122 @@ impl From<NoMemory> for std::io::Error {
     fn from(_: NoMemory) -> Self { std::io::ErrorKind::OutOfMemory.into() }
 }
 
-/// A vector for operations that must report allocation failure to C callers.
-#[derive(Debug)]
-pub(crate) struct FallibleVec<T>(fc::Vec<T>);
-impl<T> Default for FallibleVec<T> { fn default() -> Self { Self::new() } }
-impl<T> FallibleVec<T> {
-    pub(crate) fn new() -> Self { Self(fc::Vec::new_in(alloc())) }
-    pub(crate) fn reserve(&mut self, n: usize) -> Result<(), NoMemory> {
-        self.0.reserve(n).map_err(|_| NoMemory)
-    }
-    pub(crate) fn push(&mut self, value: T) -> Result<(), NoMemory> {
-        self.0.push(value).map_err(|_| NoMemory)
-    }
-    pub(crate) fn extend_from_slice(&mut self, data: &[T]) -> Result<(), NoMemory> where T: Copy {
-        self.0.extend_from_slice(data).map_err(|_| NoMemory)
-    }
-    pub(crate) fn copy_from(data: &[T]) -> Result<Self, NoMemory> where T: Copy {
-        fc::Vec::from_slice_in(data, alloc()).map(Self).map_err(|_| NoMemory)
-    }
-    pub(crate) fn swap_remove(&mut self, index: usize) -> T {
-        self.0.swap_remove(index).unwrap_or_else(|_| oom())
-    }
-    pub(crate) fn remove(&mut self, index: usize) -> T {
-        self.0.remove(index).unwrap_or_else(|_| oom())
-    }
-    pub(crate) fn retain(&mut self, f: impl FnMut(&T) -> bool) { self.0.retain(f); }
-    pub(crate) fn as_slice(&self) -> &[T] { self.0.as_slice() }
+impl From<fc::ReserveError> for NoMemory {
+    fn from(_: fc::ReserveError) -> Self { NoMemory }
 }
-impl<T> From<FallibleVec<T>> for Vec<T> {
-    fn from(value: FallibleVec<T>) -> Self { Self(value.0) }
+impl From<fc::VecError> for NoMemory {
+    fn from(_: fc::VecError) -> Self { NoMemory }
 }
-impl<T> std::ops::Deref for FallibleVec<T> {
-    type Target = [T];
-    fn deref(&self) -> &[T] { self.0.as_slice() }
-}
-impl<T> std::ops::DerefMut for FallibleVec<T> {
-    fn deref_mut(&mut self) -> &mut [T] { self.0.as_mut_slice() }
-}
-impl<T> IntoIterator for FallibleVec<T> {
-    type Item = T;
-    type IntoIter = <fc::Vec<T> as IntoIterator>::IntoIter;
-    fn into_iter(self) -> Self::IntoIter { <fc::Vec<T> as IntoIterator>::into_iter(self.0) }
-}
-impl<'a, T> IntoIterator for &'a FallibleVec<T> {
-    type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
-    fn into_iter(self) -> Self::IntoIter { self.iter() }
-}
-impl<'a, T> IntoIterator for &'a mut FallibleVec<T> {
-    type Item = &'a mut T;
-    type IntoIter = std::slice::IterMut<'a, T>;
-    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
+impl From<fc::StringError> for NoMemory {
+    fn from(_: fc::StringError) -> Self { NoMemory }
 }
 
-/// Ordinary collections use the c-ares callbacks without fallible plumbing.
-/// Like std's containers, an allocation failure aborts the process.
-pub struct Vec<T>(fc::Vec<T>);
-impl<T> Default for Vec<T> { fn default() -> Self { Self::new() } }
-impl<T: Clone> Clone for Vec<T> {
-    fn clone(&self) -> Self { reserve(self.0.clone_in(alloc())).into() }
-}
-impl<T> From<fc::Vec<T>> for Vec<T> { fn from(value: fc::Vec<T>) -> Self { Self(value) } }
-impl<T> Vec<T> {
-    pub(crate) fn new() -> Self { Self(fc::Vec::new_in(alloc())) }
-    pub(crate) fn with_capacity(n: usize) -> Self {
-        Self(reserve(fc::Vec::with_capacity_in(n, alloc())))
-    }
-    pub(crate) fn from_slice(data: &[T]) -> Self where T: Clone {
-        Self(reserve(fc::Vec::from_slice_in(data, alloc())))
-    }
-    pub(crate) fn into_boxed_slice(self) -> Owned<[T]> {
-        reserve(self.0.into_boxed_slice())
-    }
-    pub(crate) unsafe fn from_raw_parts(ptr: *mut T, len: usize, capacity: usize) -> Self {
-        Self(unsafe { fc::Vec::from_raw_parts_in(ptr, len, capacity, alloc()) })
-    }
-    pub(crate) fn as_slice(&self) -> &[T] { self.0.as_slice() }
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] { self.0.as_mut_slice() }
-    pub(crate) fn push(&mut self, value: T) { reserve(self.0.push(value)); }
-    pub(crate) fn pop(&mut self) -> Option<T> { self.0.pop() }
-    pub(crate) fn insert(&mut self, index: usize, value: T) {
-        self.0.insert(index, value).unwrap_or_else(|_| oom());
-    }
-    pub(crate) fn remove(&mut self, index: usize) -> T {
-        self.0.remove(index).unwrap_or_else(|_| oom())
-    }
-    pub(crate) fn swap_remove(&mut self, index: usize) -> T {
-        self.0.swap_remove(index).unwrap_or_else(|_| oom())
-    }
-    pub(crate) fn extend_from_slice(&mut self, other: &[T]) where T: Clone {
-        reserve(self.0.extend_from_slice(other));
-    }
-    pub(crate) fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        reserve(self.0.extend(iter));
-    }
-    pub(crate) fn reserve(&mut self, n: usize) { reserve(self.0.reserve(n)); }
-    pub(crate) fn truncate(&mut self, n: usize) { self.0.truncate(n); }
-    pub(crate) fn clear(&mut self) { self.0.clear(); }
-    pub(crate) fn retain(&mut self, f: impl FnMut(&T) -> bool) { self.0.retain(f); }
-    pub(crate) fn resize(&mut self, n: usize, value: T) where T: Clone {
-        reserve(self.0.resize(n, value));
-    }
-    pub(crate) fn split_off(&mut self, at: usize) -> Self {
-        Self(self.0.split_off(at).unwrap_or_else(|_| oom()))
-    }
-    pub(crate) fn append(&mut self, other: &mut Self) {
-        reserve(self.0.append(&mut other.0));
-    }
-    pub(crate) fn dedup(&mut self) where T: PartialEq { self.0.dedup(); }
-    pub(crate) fn dedup_by_key<F, K>(&mut self, f: F) where F: FnMut(&mut T) -> K, K: PartialEq {
-        self.0.dedup_by_key(f);
-    }
-    pub(crate) fn dedup_by<F>(&mut self, same_bucket: F) where F: FnMut(&mut T, &mut T) -> bool {
-        self.0.dedup_by(same_bucket);
-    }
-    pub(crate) fn drain<R>(&mut self, range: R) -> fc::Drain<'_, T>
-    where R: std::ops::RangeBounds<usize> {
-        self.0.drain(range).unwrap_or_else(|_| oom())
-    }
-}
-impl<T> std::ops::Deref for Vec<T> {
-    type Target = [T];
-    fn deref(&self) -> &[T] { self.0.as_slice() }
-}
-impl<T> std::ops::DerefMut for Vec<T> {
-    fn deref_mut(&mut self) -> &mut [T] { self.0.as_mut_slice() }
-}
-impl<T> AsRef<[T]> for Vec<T> { fn as_ref(&self) -> &[T] { self } }
-impl<T> AsMut<[T]> for Vec<T> { fn as_mut(&mut self) -> &mut [T] { self } }
-impl<T> std::borrow::Borrow<[T]> for Vec<T> { fn borrow(&self) -> &[T] { self } }
-impl<T> FromIterator<T> for Vec<T> {
-    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        Self(reserve(fc::Vec::from_iter_in(iter, alloc())))
-    }
-}
-impl<T> Extend<T> for Vec<T> {
-    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { self.extend(iter) }
-}
-impl<T> IntoIterator for Vec<T> {
-    type Item = T;
-    type IntoIter = <fc::Vec<T> as IntoIterator>::IntoIter;
-    fn into_iter(self) -> Self::IntoIter { <fc::Vec<T> as IntoIterator>::into_iter(self.0) }
-}
-impl<'a, T> IntoIterator for &'a Vec<T> {
-    type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
-    fn into_iter(self) -> Self::IntoIter { self.iter() }
-}
-impl<'a, T> IntoIterator for &'a mut Vec<T> {
-    type Item = &'a mut T;
-    type IntoIter = std::slice::IterMut<'a, T>;
-    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
-}
-impl<T: Clone> From<&[T]> for Vec<T> { fn from(data: &[T]) -> Self { Self::from_slice(data) } }
-impl<T, const N: usize> From<[T; N]> for Vec<T> { fn from(data: [T; N]) -> Self { data.into_iter().collect() } }
-impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for Vec<T> {
-    fn eq(&self, other: &[T; N]) -> bool { self.as_slice() == other }
-}
-impl<T: PartialEq, const N: usize> PartialEq<&[T; N]> for Vec<T> {
-    fn eq(&self, other: &&[T; N]) -> bool { self.as_slice() == **other }
-}
-impl<T: PartialEq> PartialEq<&[T]> for Vec<T> {
-    fn eq(&self, other: &&[T]) -> bool { self.as_slice() == *other }
-}
-impl<T: PartialEq> PartialEq<std::vec::Vec<T>> for Vec<T> {
-    fn eq(&self, other: &std::vec::Vec<T>) -> bool { self.as_slice() == other }
-}
-impl<T: PartialEq> PartialEq for Vec<T> {
-    fn eq(&self, other: &Self) -> bool { self.as_slice() == other.as_slice() }
-}
-impl<T: Eq> Eq for Vec<T> {}
-impl<T: PartialOrd> PartialOrd for Vec<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { self.as_slice().partial_cmp(other.as_slice()) }
-}
-impl<T: Ord> Ord for Vec<T> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.as_slice().cmp(other.as_slice()) }
-}
-impl<T: std::hash::Hash> std::hash::Hash for Vec<T> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.as_slice().hash(state) }
-}
-impl<T: std::fmt::Debug> std::fmt::Debug for Vec<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.as_slice().fmt(f) }
-}
+/// Fallible vector/string aliases. All allocation uses the library allocator;
+/// callers use the `*_in` constructors and propagate allocation failures.
+pub type Vec<T> = fc::Vec<T>;
+pub(crate) type String = fc::String;
 
 /// DNS wire buffers use the same callback-backed storage as every other
 /// container.
 pub(crate) type ByteBuf = Vec<u8>;
 
-/// Byte-buffer writes for DNS serialization.
+/// An empty vector using the current library allocator.
+pub(crate) fn empty_vec<T>() -> Vec<T> { Vec::new_in(allocator()) }
+
+/// Copy a slice into a vector using the current library allocator.
+pub(crate) fn vec_from_slice<T: Clone>(data: &[T]) -> Result<Vec<T>, fc::ReserveError> {
+    Vec::from_slice_in(data, allocator())
+}
+
+/// Collect an iterator into a vector using the current library allocator.
+pub(crate) fn collect_vec<T, I>(iter: I) -> Result<Vec<T>, fc::ReserveError>
+where
+    I: IntoIterator<Item = T>,
+{
+    Vec::from_iter_in(iter, allocator())
+}
+
+/// Build a vector from an array using the current library allocator.
+pub(crate) fn vec_from_array<T, const N: usize>(data: [T; N]) -> Result<Vec<T>, fc::ReserveError> {
+    Vec::from_array_in(data, allocator())
+}
+
+/// An empty string using the current library allocator.
+pub(crate) fn string() -> String { String::new_in(allocator()) }
+
+/// An owned copy of `s` using the current library allocator.
+pub(crate) fn string_from(s: &str) -> Result<String, fc::ReserveError> {
+    String::from_str_in(s, allocator())
+}
+
+/// Lossy UTF-8 conversion to an owned string.
+pub(crate) fn string_from_utf8_lossy(bytes: &[u8]) -> Result<String, fc::ReserveError> {
+    match String::from_utf8_lossy(bytes, allocator())? {
+        fc::Cow::Borrowed(s) => String::from_str_in(s, allocator()),
+        fc::Cow::Owned(s) => Ok(s),
+    }
+}
+
+/// Collect characters into a string using the current library allocator.
+pub(crate) fn collect_string<I>(iter: I) -> Result<String, fc::ReserveError>
+where
+    I: IntoIterator<Item = char>,
+{
+    String::from_chars_in(iter, allocator())
+}
+
+/// Byte-buffer writes for DNS serialization. Every write can allocate.
 #[allow(dead_code)]
 pub(crate) trait BufMut {
-    fn put_u8(&mut self, value: u8);
-    fn put_u16(&mut self, value: u16);
-    fn put_slice(&mut self, bytes: &[u8]);
+    fn put_u8(&mut self, value: u8) -> Result<(), fc::ReserveError>;
+    fn put_u16(&mut self, value: u16) -> Result<(), fc::ReserveError>;
+    fn put_slice(&mut self, bytes: &[u8]) -> Result<(), fc::ReserveError>;
 }
 impl BufMut for Vec<u8> {
-    fn put_u8(&mut self, value: u8) { self.push(value); }
-    fn put_u16(&mut self, value: u16) { self.extend_from_slice(&value.to_be_bytes()); }
-    fn put_slice(&mut self, bytes: &[u8]) { self.extend_from_slice(bytes); }
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct FallibleString(FallibleVec<u8>);
-impl FallibleString {
-    pub(crate) fn new() -> Self { Self(FallibleVec::new()) }
-    pub(crate) fn push_str(&mut self, s: &str) -> Result<(), NoMemory> { self.0.extend_from_slice(s.as_bytes()) }
-    pub(crate) fn push_lossy(&mut self, bytes: &[u8]) -> Result<(), NoMemory> {
-        for chunk in bytes.utf8_chunks() {
-            self.push_str(chunk.valid())?;
-            if !chunk.invalid().is_empty() { self.push_str("\u{fffd}")?; }
-        }
-        Ok(())
+    fn put_u8(&mut self, value: u8) -> Result<(), fc::ReserveError> { self.push(value) }
+    fn put_u16(&mut self, value: u16) -> Result<(), fc::ReserveError> {
+        self.extend_from_slice(&value.to_be_bytes())
+    }
+    fn put_slice(&mut self, bytes: &[u8]) -> Result<(), fc::ReserveError> {
+        self.extend_from_slice(bytes)
     }
 }
-impl std::ops::Deref for FallibleString {
-    type Target = str;
-    fn deref(&self) -> &str {
-        unsafe { std::str::from_utf8_unchecked(&self.0) }
-    }
-}
-impl std::fmt::Write for FallibleString {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result { self.push_str(s).map_err(|_| std::fmt::Error) }
-}
-
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct String(Vec<u8>);
-impl String {
-    pub(crate) fn new() -> Self { Self(Vec::new()) }
-    pub(crate) fn with_capacity(n: usize) -> Self { Self(Vec::with_capacity(n)) }
-    pub(crate) fn as_str(&self) -> &str { self }
-    pub(crate) fn push_str(&mut self, s: &str) { self.0.extend_from_slice(s.as_bytes()); }
-    pub(crate) fn push(&mut self, ch: char) { self.push_str(ch.encode_utf8(&mut [0; 4])); }
-    pub(crate) fn from_utf8_lossy(bytes: &[u8]) -> Self {
-        let mut out = Self::new();
-        for chunk in bytes.utf8_chunks() {
-            out.push_str(chunk.valid());
-            if !chunk.invalid().is_empty() { out.push_str("\u{fffd}"); }
-        }
-        out
-    }
-}
-impl std::ops::Deref for String {
-    type Target = str;
-    fn deref(&self) -> &str {
-        unsafe { std::str::from_utf8_unchecked(&self.0) }
-    }
-}
-impl std::fmt::Debug for String {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { std::fmt::Debug::fmt(&**self, f) }
-}
-impl std::fmt::Display for String {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self) }
-}
-impl std::fmt::Write for String {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result { self.push_str(s); Ok(()) }
-}
-impl AsRef<str> for String { fn as_ref(&self) -> &str { self } }
-impl AsRef<[u8]> for String { fn as_ref(&self) -> &[u8] { self.as_bytes() } }
-impl AsRef<std::path::Path> for String { fn as_ref(&self) -> &std::path::Path { std::path::Path::new(self.as_str()) } }
-impl FromIterator<char> for String {
-    fn from_iter<I: IntoIterator<Item = char>>(iter: I) -> Self {
-        let mut out = Self::new();
-        for ch in iter { out.push(ch); }
-        out
-    }
-}
-impl std::borrow::Borrow<str> for String { fn borrow(&self) -> &str { self } }
-impl From<&str> for String { fn from(s: &str) -> Self { let mut out = Self::new(); out.push_str(s); out } }
-impl PartialEq<str> for String { fn eq(&self, other: &str) -> bool { &**self == other } }
-impl PartialEq<&str> for String { fn eq(&self, other: &&str) -> bool { &**self == *other } }
 
 #[cfg(test)]
 macro_rules! vec {
-    () => { $crate::mem::Vec::new() };
+    () => { $crate::mem::empty_vec() };
     ($value:expr; $count:expr) => {{
-        let mut out = $crate::mem::Vec::new();
-        out.resize($count, $value);
+        let mut out = $crate::mem::empty_vec();
+        out.resize($count, $value).expect("vec! resize");
         out
     }};
-    ($($value:expr),+ $(,)?) => { $crate::mem::Vec::from([$($value),+]) };
+    ($($value:expr),+ $(,)?) => {
+        $crate::mem::vec_from_array([$($value),+]).expect("vec! allocation")
+    };
 }
 #[cfg(test)]
 pub(crate) use vec;
 
-pub(crate) fn join<S: AsRef<str>>(parts: &[S], separator: &str) -> String {
-    let mut out = String::new();
+pub(crate) fn join<S: AsRef<str>>(
+    parts: &[S],
+    separator: &str,
+) -> Result<String, fc::ReserveError> {
+    let mut out = string();
     for (i, part) in parts.iter().enumerate() {
-        if i != 0 { out.push_str(separator); }
-        out.push_str(part.as_ref());
+        if i != 0 { out.push_str(separator)?; }
+        out.push_str(part.as_ref())?;
     }
-    out
+    Ok(out)
 }
 
 #[derive(Debug)]
 pub(crate) struct CString { ptr: NonNull<u8>, len: usize, alloc: fc::Alloc }
 impl CString {
-    pub(crate) fn from_string(s: FallibleString) -> Result<Self, crate::core::AresError> {
+    pub(crate) fn from_string(s: &str) -> Result<Self, crate::core::AresError> {
         Self::new(s.as_bytes())
+    }
+    pub(crate) fn try_clone(&self) -> Result<Self, crate::core::AresError> {
+        Self::new(self.as_bytes())
     }
     pub(crate) fn new(bytes: impl AsRef<[u8]>) -> Result<Self, crate::core::AresError> {
         let bytes = bytes.as_ref();
@@ -550,16 +359,6 @@ impl std::ops::Deref for CString {
     type Target = std::ffi::CStr;
     fn deref(&self) -> &Self::Target {
         unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(std::slice::from_raw_parts(self.ptr.as_ptr(), self.len + 1)) }
-    }
-}
-impl Default for CString {
-    fn default() -> Self {
-        match Self::new([]) { Ok(empty) => empty, Err(_) => oom() }
-    }
-}
-impl Clone for CString {
-    fn clone(&self) -> Self {
-        match Self::new(self.as_bytes()) { Ok(copy) => copy, Err(_) => oom() }
     }
 }
 impl Drop for CString {

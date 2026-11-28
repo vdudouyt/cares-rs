@@ -122,7 +122,7 @@ pub fn sort_addrinfo(items: &mut [AddrRecord]) {
 }
 
 pub(crate) fn parse_sortlist(s: &str) -> Result<Vec<SortlistEntry>, AresError> {
-    let mut entries = Vec::new();
+    let mut entries = Vec::new_in(crate::mem::allocator());
     for token in s.split(|c: char| c.is_whitespace() || c == ';').filter(|t| !t.is_empty()) {
         // Formats: "ip/mask", "ip/bits", or "ip".
         if let Some((addr_s, mask_s)) = token.split_once('/') {
@@ -130,18 +130,18 @@ pub(crate) fn parse_sortlist(s: &str) -> Result<Vec<SortlistEntry>, AresError> {
             if let Ok(bits) = mask_s.parse::<u8>() {
                 let max = if addr.is_ipv4() { 32 } else { 128 };
                 if bits > max { return Err(ARES_EBADSTR.into()); }
-                entries.push(SortlistEntry { addr, mask_bits: bits });
+                entries.push(SortlistEntry { addr, mask_bits: bits })?;
             } else {
                 // Dotted netmask, IPv4 only.
                 let mask: std::net::Ipv4Addr = mask_s.parse().map_err(|_| ARES_EBADSTR)?;
                 let mask_u32 = u32::from(mask);
                 let bits = mask_u32.leading_ones() as u8;
-                entries.push(SortlistEntry { addr, mask_bits: bits });
+                entries.push(SortlistEntry { addr, mask_bits: bits })?;
             }
         } else {
             let addr: IpAddr = token.parse().map_err(|_| ARES_EBADSTR)?;
             let bits = if addr.is_ipv4() { 32 } else { 128 };
-            entries.push(SortlistEntry { addr, mask_bits: bits });
+            entries.push(SortlistEntry { addr, mask_bits: bits })?;
         }
     }
     Ok(entries)
@@ -150,7 +150,7 @@ pub(crate) fn parse_sortlist(s: &str) -> Result<Vec<SortlistEntry>, AresError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mem::{vec, String};
+    use crate::mem::vec;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn rec(ip: IpAddr) -> AddrRecord {
@@ -178,7 +178,9 @@ mod tests {
             rec(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
         ];
         apply_sortlist(&list, &mut items);
-        let got: Vec<_> = items.iter().map(|r| String::from_utf8_lossy(r.ip.to_string().as_bytes())).collect();
+        let got: Vec<_> = crate::mem::collect_vec(
+            items.iter().map(|r| crate::mem::string_from_utf8_lossy(r.ip.to_string().as_bytes()).unwrap()),
+        ).unwrap();
         assert_eq!(got.as_slice(), &["2.2.2.2", "3.3.3.3", "9.9.9.9", "8.8.8.8"]);
     }
 
@@ -210,7 +212,9 @@ mod tests {
             rec(IpAddr::V6("2001:0:0:1::1".parse().unwrap())),
         ];
         sort_addrinfo(&mut items);
-        let got: Vec<_> = items.iter().map(|r| String::from_utf8_lossy(r.ip.to_string().as_bytes())).collect();
+        let got: Vec<_> = crate::mem::collect_vec(
+            items.iter().map(|r| crate::mem::string_from_utf8_lossy(r.ip.to_string().as_bytes()).unwrap()),
+        ).unwrap();
         assert_eq!(got[0], "::1");
         assert_eq!(got[1], "9.9.9.9");
         assert_eq!(got[2], "2002::1");

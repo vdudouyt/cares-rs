@@ -34,7 +34,7 @@ impl AddressFamily {
 
 /// A merged hosts entry: every IP and name upstream folds together across
 /// lines that share an IP or any hostname.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct HostEntry {
     pub ips: Vec<IpAddr>,
     /// File order; the first name is the primary/canonical hostname.
@@ -51,7 +51,7 @@ impl HostEntry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct HostLookup {
     pub canonical: String,
     pub aliases: Vec<String>,
@@ -61,24 +61,30 @@ pub struct HostLookup {
 /// Upstream caps the alias list derived from one hosts entry at 100.
 const MAX_HOST_ALIASES: usize = 100;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
 pub struct Hosts {
     entries: Vec<HostEntry>,
+}
+
+impl Default for Hosts {
+    fn default() -> Self {
+        Self { entries: crate::mem::empty_vec() }
+    }
 }
 
 impl Hosts {
     /// Parse hosts content, merging like upstream `ares_hosts_file_add`: an IP
     /// match is checked first, then any hostname match; names keep file order.
-    pub fn parse(content: &str) -> Self {
+    pub fn parse(content: &str) -> Result<Self, crate::core::AresError> {
         let mut hosts = Self::default();
 
         for line in content.lines() {
-            if let Some(entry) = Self::parse_line(line) {
-                hosts.add_entry(entry);
+            if let Some(entry) = Self::parse_line(line)? {
+                hosts.add_entry(entry)?;
             }
         }
 
-        hosts
+        Ok(hosts)
     }
 
     pub fn from_path<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
@@ -87,10 +93,10 @@ impl Hosts {
             .map_err(fs_io_error)?;
         let content = std::str::from_utf8(&bytes)
             .map_err(|_| std::io::ErrorKind::InvalidData)?;
-        Ok(Self::parse(content))
+        Self::parse(content).map_err(|_| std::io::ErrorKind::OutOfMemory.into())
     }
 
-    fn parse_line(line: &str) -> Option<HostEntry> {
+    fn parse_line(line: &str) -> Result<Option<HostEntry>, crate::core::AresError> {
         let line = match line.find('#') {
             Some(pos) => &line[..pos],
             None => line,
@@ -98,30 +104,30 @@ impl Hosts {
 
         let mut parts = line.split_whitespace();
 
-        let ip_str = parts.next()?;
-        let ip = IpAddr::from_str(ip_str).ok()?;
+        let Some(ip_str) = parts.next() else { return Ok(None) };
+        let Ok(ip) = IpAddr::from_str(ip_str) else { return Ok(None) };
 
-        let mut names = Vec::new();
+        let mut names = crate::mem::empty_vec();
         for name in parts {
             if !names.iter().any(|n: &String| n.eq_ignore_ascii_case(name)) {
-                names.push(String::from(name));
+                names.push(crate::mem::string_from(name)?)?;
             }
         }
         if names.is_empty() {
-            return None;
+            return Ok(None);
         }
 
-        Some(HostEntry { ips: Vec::from([ip]), names })
+        Ok(Some(HostEntry { ips: crate::mem::vec_from_array([ip])?, names }))
     }
 
-    fn add_entry(&mut self, entry: HostEntry) {
-        let Some(ip) = entry.ips.first().copied() else { return; };
+    fn add_entry(&mut self, entry: HostEntry) -> Result<(), crate::core::AresError> {
+        let Some(ip) = entry.ips.first().copied() else { return Ok(()) };
         let Some(match_idx) = self.find_merge_target(ip, &entry.names) else {
-            self.entries.push(entry);
-            return;
+            self.entries.push(entry)?;
+            return Ok(());
         };
 
-        let mut new_names = Vec::new();
+        let mut new_names = crate::mem::empty_vec();
         for name in entry.names.into_iter() {
             if self.entries[match_idx].has_name(&name) {
                 continue;
@@ -136,14 +142,15 @@ impl Hosts {
             {
                 continue;
             }
-            new_names.push(name);
+            new_names.push(name)?;
         }
 
         let target = &mut self.entries[match_idx];
         if !target.ips.contains(&ip) {
-            target.ips.push(ip);
+            target.ips.push(ip)?;
         }
-        target.names.extend(new_names);
+        target.names.extend(new_names)?;
+        Ok(())
     }
 
     /// IP matches win over hostname matches; hostnames are checked in file order.
@@ -162,53 +169,53 @@ impl Hosts {
     pub fn lookup(&self, name: &str, family: AddressFamily) -> Option<HostLookup> {
         let entry = self.entries.iter().find(|e| e.has_name(name))?;
 
-        let addrs: Vec<IpAddr> = entry
-            .ips
-            .iter()
-            .copied()
-            .filter(|ip| match family {
-                AddressFamily::Any => true,
-                AddressFamily::Ipv4 => ip.is_ipv4(),
-                AddressFamily::Ipv6 => ip.is_ipv6(),
-            })
-            .collect();
+        let addrs: Vec<IpAddr> = crate::mem::collect_vec(
+            entry
+                .ips
+                .iter()
+                .copied()
+                .filter(|ip| match family {
+                    AddressFamily::Any => true,
+                    AddressFamily::Ipv4 => ip.is_ipv4(),
+                    AddressFamily::Ipv6 => ip.is_ipv6(),
+                }),
+        ).ok()?;
         if addrs.is_empty() {
             return None;
         }
 
         Some(HostLookup {
-            canonical: String::from(entry.canonical()),
-            aliases: entry_alias_list(entry),
+            canonical: crate::mem::string_from(entry.canonical()).ok()?,
+            aliases: entry_alias_list(entry)?,
             addrs,
         })
     }
 
     pub fn reverse_lookup(&self, ip: IpAddr) -> Option<HostLookup> {
         let entry = self.entries.iter().find(|e| e.ips.contains(&ip))?;
-        let addrs: Vec<IpAddr> = entry
-            .ips
-            .iter()
-            .copied()
-            .filter(|candidate| candidate.is_ipv4() == ip.is_ipv4())
-            .collect();
+        let addrs: Vec<IpAddr> = crate::mem::collect_vec(
+            entry
+                .ips
+                .iter()
+                .copied()
+                .filter(|candidate| candidate.is_ipv4() == ip.is_ipv4()),
+        ).ok()?;
 
         Some(HostLookup {
-            canonical: String::from(entry.canonical()),
-            aliases: entry_alias_list(entry),
+            canonical: crate::mem::string_from(entry.canonical()).ok()?,
+            aliases: entry_alias_list(entry)?,
             addrs,
         })
     }
 }
 
 /// Names after the primary, capped at the upstream 100-alias limit.
-fn entry_alias_list(entry: &HostEntry) -> Vec<String> {
-    entry
-        .names
-        .iter()
-        .skip(1)
-        .take(MAX_HOST_ALIASES)
-        .cloned()
-        .collect()
+fn entry_alias_list(entry: &HostEntry) -> Option<Vec<String>> {
+    let mut out = crate::mem::empty_vec();
+    for name in entry.names.iter().skip(1).take(MAX_HOST_ALIASES) {
+        out.push(name.clone_in(crate::mem::allocator()).ok()?).ok()?;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -231,7 +238,7 @@ fd00::10        myserver
 
     #[test]
     fn test_parse_basic() {
-        let hosts = Hosts::parse(SAMPLE_HOSTS);
+        let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
         // Lines merge by shared hostname: localhost (v4+v6), the three
         // myserver lines, and gateway.
         assert_eq!(hosts.entries.len(), 3);
@@ -241,17 +248,17 @@ fd00::10        myserver
 
     #[test]
     fn test_parse_line_with_comment() {
-        let entry = Hosts::parse_line("127.0.0.1 localhost # this is a comment");
+        let entry = Hosts::parse_line("127.0.0.1 localhost # this is a comment").unwrap();
         assert!(entry.is_some());
         let entry = entry.unwrap();
-        assert_eq!(entry.ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+        assert_eq!(entry.ips.as_slice(), &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
         assert_eq!(entry.names.as_slice(), &["localhost"]);
         assert_eq!(entry.canonical(), "localhost");
     }
 
     #[test]
     fn test_parse_line_with_aliases() {
-        let entry = Hosts::parse_line("127.0.0.1 localhost localhost.localdomain loopback");
+        let entry = Hosts::parse_line("127.0.0.1 localhost localhost.localdomain loopback").unwrap();
         assert!(entry.is_some());
         let entry = entry.unwrap();
         assert_eq!(entry.names[0], "localhost");
@@ -260,31 +267,31 @@ fd00::10        myserver
 
     #[test]
     fn test_parse_ipv6() {
-        let entry = Hosts::parse_line("::1 localhost");
+        let entry = Hosts::parse_line("::1 localhost").unwrap();
         assert!(entry.is_some());
         let entry = entry.unwrap();
         assert_eq!(
-            entry.ips,
-            vec![IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1))]
+            entry.ips.as_slice(),
+            &[IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1))]
         );
     }
 
     #[test]
     fn test_parse_empty_line() {
-        assert!(Hosts::parse_line("").is_none());
-        assert!(Hosts::parse_line("   ").is_none());
-        assert!(Hosts::parse_line("# comment only").is_none());
+        assert!(Hosts::parse_line("").unwrap().is_none());
+        assert!(Hosts::parse_line("   ").unwrap().is_none());
+        assert!(Hosts::parse_line("# comment only").unwrap().is_none());
     }
 
     #[test]
     fn test_parse_malformed() {
-        assert!(Hosts::parse_line("not-an-ip hostname").is_none());
-        assert!(Hosts::parse_line("127.0.0.1").is_none()); // no hostname
+        assert!(Hosts::parse_line("not-an-ip hostname").unwrap().is_none());
+        assert!(Hosts::parse_line("127.0.0.1").unwrap().is_none()); // no hostname
     }
 
     #[test]
     fn test_lookup_localhost() {
-        let hosts = Hosts::parse(SAMPLE_HOSTS);
+        let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
         let result = hosts.lookup("localhost", AddressFamily::Any);
         assert!(result.is_some());
@@ -298,7 +305,7 @@ fd00::10        myserver
 
     #[test]
     fn test_lookup_ipv4_only() {
-        let hosts = Hosts::parse(SAMPLE_HOSTS);
+        let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
         let result = hosts.lookup("localhost", AddressFamily::Ipv4);
         assert!(result.is_some());
@@ -309,7 +316,7 @@ fd00::10        myserver
 
     #[test]
     fn test_lookup_ipv6_only() {
-        let hosts = Hosts::parse(SAMPLE_HOSTS);
+        let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
         let result = hosts.lookup("localhost", AddressFamily::Ipv6);
         assert!(result.is_some());
@@ -320,7 +327,7 @@ fd00::10        myserver
 
     #[test]
     fn test_lookup_multiple_ips() {
-        let hosts = Hosts::parse(SAMPLE_HOSTS);
+        let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
         let result = hosts.lookup("myserver", AddressFamily::Any);
         assert!(result.is_some());
@@ -335,15 +342,15 @@ fd00::10        myserver
         let hosts = Hosts::parse(
             "1.2.3.4 primary.example alias1 alias2\n\
              5.6.7.8 primary.example alias3\n",
-        );
+        ).unwrap();
         assert_eq!(hosts.entries.len(), 1);
 
         let result = hosts.lookup("alias1", AddressFamily::Any).unwrap();
         assert_eq!(result.canonical, "primary.example");
         assert_eq!(result.aliases.as_slice(), &["alias1", "alias2", "alias3"]);
         assert_eq!(
-            result.addrs,
-            vec![
+            result.addrs.as_slice(),
+            &[
                 IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
                 IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8)),
             ]
@@ -360,18 +367,18 @@ fd00::10        myserver
 
     #[test]
     fn test_alias_output_is_capped_at_100() {
-        let mut line = String::from("1.2.3.4 primary");
+        let mut line = crate::mem::string_from("1.2.3.4 primary").unwrap();
         for i in 0..150 {
-            line.push_str(&format!(" alias{i}"));
+            line.push_str(&format!(" alias{i}")).unwrap();
         }
-        let hosts = Hosts::parse(&line);
+        let hosts = Hosts::parse(&line).unwrap();
         let result = hosts.lookup("primary", AddressFamily::Any).unwrap();
         assert_eq!(result.aliases.len(), MAX_HOST_ALIASES);
     }
 
     #[test]
     fn test_lookup_by_alias() {
-        let hosts = Hosts::parse(SAMPLE_HOSTS);
+        let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
         let result = hosts.lookup("loopback", AddressFamily::Any);
         assert!(result.is_some());
@@ -381,7 +388,7 @@ fd00::10        myserver
 
     #[test]
     fn test_lookup_case_insensitive() {
-        let hosts = Hosts::parse(SAMPLE_HOSTS);
+        let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
         let result = hosts.lookup("LOCALHOST", AddressFamily::Any);
         assert!(result.is_some());
@@ -392,7 +399,7 @@ fd00::10        myserver
 
     #[test]
     fn test_lookup_not_found() {
-        let hosts = Hosts::parse(SAMPLE_HOSTS);
+        let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
         let result = hosts.lookup("nonexistent", AddressFamily::Any);
         assert!(result.is_none());
@@ -400,7 +407,7 @@ fd00::10        myserver
 
     #[test]
     fn test_reverse_lookup() {
-        let hosts = Hosts::parse(SAMPLE_HOSTS);
+        let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
         let result = hosts.reverse_lookup(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         assert!(result.is_some());

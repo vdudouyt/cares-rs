@@ -3,7 +3,6 @@
 //! does not echo it exactly, a cheap extra defence against spoofing. Stateless:
 //! the expected case is read back from the packet as sent.
 
-use rand::Rng;
 use std::ops::Range;
 
 use super::{Ctx, Plugin, ReceiveVerdict};
@@ -96,6 +95,7 @@ fn question_matches_case(resp: &[u8], expected: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[allow(unused_must_use)]
 mod tests {
     use super::*;
     use rand::SeedableRng;
@@ -103,10 +103,10 @@ mod tests {
     fn rng() -> rand::rngs::StdRng { rand::rngs::StdRng::seed_from_u64(1) }
 
     fn query() -> crate::mem::ByteBuf {
-        crate::mem::ByteBuf::from([
+        crate::mem::ByteBuf::from(crate::mem::vec_from_array([
             0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
-        ])
+        ]).unwrap())
     }
 
     #[test]
@@ -117,7 +117,7 @@ mod tests {
         let randomized = question_name(&q).unwrap();
         assert_eq!(randomized.len(), 13);
         assert!(question_matches_case(&q, randomized));
-        let mut mismatch = q.clone();
+        let mut mismatch = q.clone_in(crate::mem::allocator()).unwrap();
         mismatch[13] ^= 0x20; // Always change one letter, independent of RNG output.
         assert!(!question_matches_case(&mismatch, randomized));
     }
@@ -147,17 +147,17 @@ mod tests {
         let mut packet = query();
         packet.truncate(12);
         for len in [63, 63, 63, 61] {
-            packet.push(len);
-            packet.extend(std::iter::repeat_n(b'a', len as usize));
+            packet.push(len).unwrap();
+            packet.extend(std::iter::repeat_n(b'a', len as usize)).unwrap();
         }
-        packet.push(0);
+        packet.push(0).unwrap();
         assert_eq!(question_name(&packet).unwrap().len(), 255);
         randomize_question_name(&mut packet, &mut rng()).unwrap();
 
         packet[204] = 62; // Increase the final label beyond the DNS name limit.
         let end = packet.len() - 1;
-        packet.insert(end, b'a');
-        let before = packet.clone();
+        packet.insert(end, b'a').unwrap();
+        let before = packet.clone_in(crate::mem::allocator()).unwrap();
         assert!(randomize_question_name(&mut packet, &mut rng()).is_none());
         assert_eq!(packet, before);
     }

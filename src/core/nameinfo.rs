@@ -52,7 +52,10 @@ pub(crate) fn assemble_nameinfo(
         Ok(name) => nameinfo_from_hostname(name, port, flags, io_timeouts),
         Err(err) => {
             if err.code() == ARES_ENOTFOUND && (flags & ARES_NI_NAMEREQD) == 0 {
-                let ip_str = format_ip_with_scope(&ip, scope_id, flags);
+                let ip_str = match format_ip_with_scope(&ip, scope_id, flags) {
+                    Ok(s) => s,
+                    Err(err) => return NameinfoReply { status: err, node: None, service: None, timeouts: 0 },
+                };
                 match CString::new(ip_str.as_bytes()) {
                     Ok(name) => {
                         let service = if want_service {
@@ -77,7 +80,10 @@ pub(crate) fn nameinfo_from_hostname(name: CString, port: u16, flags: i32, timeo
     let mut name = name;
 
     if flags & ARES_NI_NOFQDN != 0 {
-        let name_str = String::from_utf8_lossy(name.as_bytes());
+        let name_str = match crate::mem::string_from_utf8_lossy(name.as_bytes()) {
+            Ok(s) => s,
+            Err(_) => return NameinfoReply { status: crate::ffi::error::ARES_ENOMEM.into(), node: None, service: None, timeouts: 0 },
+        };
         if let Some(dot_pos) = name_str.find('.') {
             name = match CString::new(&name_str[..dot_pos]) {
                 Ok(name) => name,
@@ -95,20 +101,24 @@ pub(crate) fn nameinfo_from_hostname(name: CString, port: u16, flags: i32, timeo
     NameinfoReply { status: ARES_SUCCESS.into(), node: Some(name), service, timeouts }
 }
 
-pub(crate) fn format_ip_with_scope(ip: &IpAddr, scope_id: u32, flags: i32) -> String {
-    let mut out = String::new();
-    let _ = write!(out, "{ip}");
+pub(crate) fn format_ip_with_scope(
+    ip: &IpAddr,
+    scope_id: u32,
+    flags: i32,
+) -> Result<String, AresError> {
+    let mut out = String::new_in(crate::mem::allocator());
+    write!(out, "{ip}").map_err(|_| crate::ffi::error::ARES_ENOMEM)?;
     // The scope id is appended regardless of the flag/scope_id check; the
     // branches are intentionally identical.
     #[allow(clippy::if_same_then_else)]
     if matches!(ip, IpAddr::V6(_)) {
         if flags & ARES_NI_NUMERICSCOPE != 0 || scope_id != 0 {
-            let _ = write!(out, "%{scope_id}");
+            write!(out, "%{scope_id}").map_err(|_| crate::ffi::error::ARES_ENOMEM)?;
         } else {
-            let _ = write!(out, "%{scope_id}");
+            write!(out, "%{scope_id}").map_err(|_| crate::ffi::error::ARES_ENOMEM)?;
         }
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn get_service_string(services: &Services, port: u16, flags: i32) -> Option<CString> {
@@ -118,8 +128,8 @@ pub(crate) fn get_service_string(services: &Services, port: u16, flags: i32) -> 
 
     // A numeric port string never contains NUL, so this is always `Some`.
     let numeric = || {
-        let mut value = String::new();
-        let _ = write!(value, "{port}");
+        let mut value = String::new_in(crate::mem::allocator());
+        write!(value, "{port}").ok()?;
         CString::new(value.as_bytes()).ok()
     };
 

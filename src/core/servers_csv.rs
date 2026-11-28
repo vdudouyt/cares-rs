@@ -2,12 +2,12 @@ use std::io::Read;
 use std::net::IpAddr;
 
 use crate::core::sysconfig::parse_ns_addr;
-use crate::mem::{ByteBuf, String, Vec};
+use crate::mem::{String, Vec};
 
 /// One parsed CSV server entry. `iface` is the optional `%<interface>` scope
 /// specifier for a link-local IPv6 address (c-ares resolves it to a scope id
 /// through the channel's `aif_nametoindex` adapter).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ParsedServer {
     pub ip: IpAddr,
     pub port: Option<u16>,
@@ -15,14 +15,14 @@ pub struct ParsedServer {
 }
 
 fn read_text(r: &mut impl Read) -> Option<String> {
-    let mut bytes = ByteBuf::new();
+    let mut bytes = Vec::new_in(crate::mem::allocator());
     let mut chunk = [0u8; 8192];
     loop {
         let n = r.read(&mut chunk).ok()?;
         if n == 0 { break; }
-        bytes.extend_from_slice(&chunk[..n]);
+        bytes.extend_from_slice(&chunk[..n]).ok()?;
     }
-    std::str::from_utf8(&bytes).ok().map(String::from)
+    String::from_utf8(bytes).ok()
 }
 
 /// Parse a comma/newline/space-separated server list; `[IPv6]:port` and bare
@@ -37,7 +37,7 @@ pub fn parse_from_reader<R: Read>(mut r: R) -> Option<Vec<(IpAddr, Option<u16>)>
 
 #[allow(dead_code)]
 pub fn parse_servers_str(s: &str) -> Option<Vec<(IpAddr, Option<u16>)>> {
-    let mut out = Vec::new();
+    let mut out = Vec::new_in(crate::mem::allocator());
 
     // c-ares also accepts space-separated entries.
     for item in s.split([',', '\n', ' ']).map(|t| t.trim()).filter(|t| !t.is_empty()) {
@@ -45,7 +45,7 @@ pub fn parse_servers_str(s: &str) -> Option<Vec<(IpAddr, Option<u16>)>> {
         if item.contains('%') {
             continue;
         }
-        out.push(parse_ns_addr(item)?);
+        out.push(parse_ns_addr(item)?).ok()?;
     }
 
     Some(out)
@@ -61,10 +61,10 @@ pub fn parse_from_reader_scoped<R: Read>(mut r: R) -> Option<Vec<ParsedServer>> 
 /// Scope-aware variant of [`parse_servers_str`]. Accepts `ip[:port][%iface]`,
 /// `[ipv6]:port%iface` and the natural `[ipv6%iface]:port` spelling.
 pub fn parse_servers_scoped_str(s: &str) -> Option<Vec<ParsedServer>> {
-    let mut out = Vec::new();
+    let mut out = Vec::new_in(crate::mem::allocator());
 
     for item in s.split([',', '\n', ' ']).map(|t| t.trim()).filter(|t| !t.is_empty()) {
-        out.push(parse_scoped_server(item)?);
+        out.push(parse_scoped_server(item)?).ok()?;
     }
 
     Some(out)
@@ -75,22 +75,22 @@ pub fn parse_servers_scoped_str(s: &str) -> Option<Vec<ParsedServer>> {
 /// brackets while `[fe80::1]:5353%lo` and `fe80::1%lo` carry it at the end.
 fn parse_scoped_server(item: &str) -> Option<ParsedServer> {
     let (addr_text, iface) = match item.find('%') {
-        None => (String::from(item), None),
+        None => (crate::mem::string_from(item).ok()?, None),
         Some(pct) => {
             if let Some(close) = item.find(']') {
                 if item.starts_with('[') && pct < close {
                     let iface = &item[pct + 1..close];
                     // Rebuild "[ip]" plus anything after the closing bracket.
-                    let mut addr_text = String::from("[");
-                    addr_text.push_str(&item[1..pct]);
-                    addr_text.push_str("]");
-                    addr_text.push_str(&item[close + 1..]);
-                    (addr_text, Some(String::from(iface)))
+                    let mut addr_text = crate::mem::string_from("[").ok()?;
+                    addr_text.push_str(&item[1..pct]).ok()?;
+                    addr_text.push_str("]").ok()?;
+                    addr_text.push_str(&item[close + 1..]).ok()?;
+                    (addr_text, Some(crate::mem::string_from(iface).ok()?))
                 } else {
-                    (String::from(&item[..pct]), Some(String::from(&item[pct + 1..])))
+                    (crate::mem::string_from(&item[..pct]).ok()?, Some(crate::mem::string_from(&item[pct + 1..]).ok()?))
                 }
             } else {
-                (String::from(&item[..pct]), Some(String::from(&item[pct + 1..])))
+                (crate::mem::string_from(&item[..pct]).ok()?, Some(crate::mem::string_from(&item[pct + 1..]).ok()?))
             }
         }
     };
@@ -105,6 +105,7 @@ fn parse_scoped_server(item: &str) -> Option<ParsedServer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mem::vec;
     use std::io::Cursor;
     use std::net::IpAddr;
 

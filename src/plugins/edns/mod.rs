@@ -51,7 +51,7 @@ impl AsyncClient {
         }
         // EDNSPSZ wider than the 16-bit OPT CLASS: rejected before any send.
         let Some(size) = self.edns_udp_size()? else { return Ok(payload) };
-        let mut buf = ByteBuf::from_slice(&payload);
+        let mut buf = crate::mem::Vec::from_slice_in(&payload, crate::mem::allocator())?;
         if !wire::append_opt(&mut buf, size) {
             return Err(ARES_EFORMERR.into());
         }

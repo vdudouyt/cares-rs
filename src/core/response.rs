@@ -77,7 +77,7 @@ impl<'a> IntoIterator for AnswerSection<'a> {
 
 /// One CNAME hop in answer order: `alias` is the owner and `name` the target.
 /// Both are absent only for synthetic hosts-file canonical entries.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct CnameEntry {
     pub ttl: u32,
     pub alias: Option<CString>,
@@ -160,9 +160,9 @@ impl<'a> ParsedResponse<'a> {
             .build_string(buf)
             .ok_or(AresError::from(ARES_EBADRESP))?;
         let mut name = CString::new(query_name.as_bytes()).map_err(|_| AresError::from(ARES_EBADRESP))?;
-        let mut items: Vec<T> = Vec::with_capacity(self.answers.len());
-        let mut aliases = Vec::new();
-        let mut cnames = Vec::new();
+        let mut items: Vec<T> = Vec::with_capacity_in(self.answers.len(), crate::mem::allocator())?;
+        let mut aliases = Vec::new_in(crate::mem::allocator());
+        let mut cnames = Vec::new_in(crate::mem::allocator());
         // Upstream clamps every A/AAAA TTL to the smallest CNAME TTL anywhere in
         // the answer section, regardless of record order.
         let min_cname_ttl = self
@@ -188,12 +188,12 @@ impl<'a> ParsedResponse<'a> {
                 cnames.push(CnameEntry {
                     ttl: answer.ttl,
                     alias: Some(owner),
-                    name: Some(alias_of.clone()),
-                });
+                    name: Some(alias_of.try_clone()?),
+                })?;
                 if expected_record_type != RECORD_TYPE_PTR {
-                    aliases.push(name);
+                    aliases.push(name)?;
                     if first_cname.is_none() {
-                        first_cname = Some(alias_of.clone());
+                        first_cname = Some(alias_of.try_clone()?);
                     }
                     name = alias_of;
                 }
@@ -207,7 +207,7 @@ impl<'a> ParsedResponse<'a> {
                 let mut ptr_buf = SliceBuf::new(answer.data);
                 let alias_of = DnsLabel::parse(&mut ptr_buf).ok_or(AresError::from(ARES_EBADRESP))?;
                 let alias_of = alias_of.build_cstring(buf).ok_or(AresError::from(ARES_EBADRESP))?;
-                aliases.push(alias_of.clone());
+                aliases.push(alias_of.try_clone()?)?;
                 if answer.record_type == RECORD_TYPE_PTR { name = alias_of; }
                 continue;
             }
@@ -223,7 +223,7 @@ impl<'a> ParsedResponse<'a> {
             let Some(parsed) = T::parse_rr(&answer) else {
                 continue;
             };
-            items.push(parsed);
+            items.push(parsed)?;
         }
         // hostent h_name is the first CNAME target, not the end of the chain.
         if matches!(expected_record_type, RECORD_TYPE_A | RECORD_TYPE_AAAA) {
@@ -258,8 +258,12 @@ pub fn addr_reply(buf: &[u8], expected_rtype: u16, require: ReplyRequire) -> Res
 }
 
 /// PTR flows also report the queried address itself as a zero-TTL record.
-pub fn push_synthetic_ptr(rrs: &mut ParsedRRs<crate::core::packets::AddrRecord>, ip: std::net::IpAddr) {
-    rrs.items.push(crate::core::packets::AddrRecord { ip, ttl: 0 });
+pub fn push_synthetic_ptr(
+    rrs: &mut ParsedRRs<crate::core::packets::AddrRecord>,
+    ip: std::net::IpAddr,
+) -> Result<(), AresError> {
+    rrs.items.push(crate::core::packets::AddrRecord { ip, ttl: 0 })?;
+    Ok(())
 }
 
 /// An empty typed chain succeeds if at least one RR of the type was seen;
@@ -275,12 +279,13 @@ pub fn soa_status(status: AresError) -> AresError {
 }
 
 #[cfg(test)]
+#[allow(unused_must_use)]
 mod tests {
     use super::*;
 
     /// Minimal one-question/one-A-answer reply with a caller-chosen RR class.
     fn a_reply(class: u16) -> Vec<u8> {
-        let mut buf = Vec::new();
+        let mut buf = Vec::new_in(crate::mem::allocator());
         buf.extend_from_slice(&[0, 1]); // id
         buf.extend_from_slice(&[0x80, 0]); // response
         buf.extend_from_slice(&[0, 1]); // qdcount
@@ -324,7 +329,7 @@ mod tests {
     /// the first target, while the addrinfo chain retains both hops in order.
     #[test]
     fn cname_chain_records_owner_target_and_ttl() {
-        let mut buf = Vec::new();
+        let mut buf = Vec::new_in(crate::mem::allocator());
         buf.extend_from_slice(&[0, 1]); // id
         buf.extend_from_slice(&[0x80, 0]); // response
         buf.extend_from_slice(&[0, 1]); // qdcount
@@ -337,7 +342,7 @@ mod tests {
         buf.extend_from_slice(&[0xc0, 0x0c]);
         buf.extend_from_slice(&[0, 5, 0, 1]);
         buf.extend_from_slice(&120u32.to_be_bytes());
-        let mut rdata = Vec::new();
+        let mut rdata = Vec::new_in(crate::mem::allocator());
         push_name(&mut rdata, "first.example");
         buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
         buf.extend_from_slice(&rdata);
@@ -346,7 +351,7 @@ mod tests {
         push_name(&mut buf, "first.example");
         buf.extend_from_slice(&[0, 5, 0, 1]);
         buf.extend_from_slice(&60u32.to_be_bytes());
-        let mut rdata = Vec::new();
+        let mut rdata = Vec::new_in(crate::mem::allocator());
         push_name(&mut rdata, "second.example");
         buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
         buf.extend_from_slice(&rdata);

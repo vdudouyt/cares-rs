@@ -24,8 +24,15 @@ pub unsafe extern "C" fn ares_gethostbyname(channel: Channel, hostname: *const c
     }
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return; };
     let hostname = unsafe { cstr_lossy(hostname) };
+    let hostname = match crate::mem::string_from(hostname) {
+        Ok(name) => name,
+        Err(_) => {
+            unsafe { callback(arg, ARES_ENOMEM, 0, std::ptr::null_mut()) };
+            return;
+        }
+    };
     let Some(client) = derive_client(channeldata, |e| on_hostent_reply(callback, arg, Err(e))) else { return; };
-    let fut = client.gethostbyname(crate::mem::String::from(hostname), family);
+    let fut = client.gethostbyname(hostname, family);
     channeldata.spawn(fut, move |r| on_hostent_reply(callback, arg, r));
 }
 
@@ -91,9 +98,16 @@ pub unsafe extern "C" fn ares_search(channel: Channel, name: *const c_char, dnsc
         unsafe { callback(arg, status.code(), 0, std::ptr::null_mut(), 0) };
         return;
     }
+    let name = match crate::mem::string_from(name_str) {
+        Ok(name) => name,
+        Err(_) => {
+            unsafe { callback(arg, ARES_ENOMEM, 0, std::ptr::null_mut(), 0) };
+            return;
+        }
+    };
     let Some(client) = derive_client(channeldata, |e| on_raw_reply(callback, arg, Err(e))) else { return; };
     let fut = client.search(
-        crate::mem::String::from(name_str),
+        name,
         dnsclass as u32,
         dnstype as u32,
         false,
@@ -171,14 +185,21 @@ fn query_dnsrec_record(
     // Cache probe: hoisted so the cache RefMut drops before the C callback;
     // holding it across a re-entrant cache access would panic
     // (tests/reentrant_callback.rs).
-    let cache_key = CacheKey::new(
+    let cache_key = match CacheKey::new(
         name,
         dnstype as u16,
         dnsclass as u16,
         0,
         channeldata.state.borrow().recursion_desired(),
         false,
-    );
+    ) {
+        Ok(key) => key,
+        Err(e) => {
+            let status = e.code();
+            unsafe { callback(arg, status, 0, std::ptr::null_mut()) };
+            return status;
+        }
+    };
     let cached = channeldata.state.borrow().shared.cache.borrow_mut().get(&cache_key, Instant::now());
     if let Some(cached_buf) = cached {
         if let Ok(dnsrec) = crate::core::dns_record::parse_record(&cached_buf, 0).and_then(dns_record::record_into_raw) {
@@ -296,7 +317,7 @@ pub(crate) fn on_send_raw_reply(callback: AresCallback, arg: *mut c_void, cache:
     match result {
         Ok(buf) => {
             if let Some(key) = key {
-                cache.borrow_mut().store_reply(&key, &buf, Instant::now());
+                let _ = cache.borrow_mut().store_reply(&key, &buf, Instant::now());
             }
             unsafe { callback(arg, ARES_SUCCESS, timeouts, buf.as_ptr() as *mut u8, buf.len() as c_int) };
         }
@@ -313,7 +334,7 @@ pub(crate) fn on_dnsrec_reply(callback: AresCallbackDnsRec, arg: *mut c_void, ca
     match result {
         Ok(buf) => {
             if let Some(key) = key {
-                cache.borrow_mut().store_reply(&key, &buf, Instant::now());
+                let _ = cache.borrow_mut().store_reply(&key, &buf, Instant::now());
             }
             match crate::core::dns_record::parse_record(&buf, 0).and_then(dns_record::record_into_raw) {
                 Ok(dnsrec) => {
@@ -443,9 +464,16 @@ pub unsafe extern "C" fn ares_getaddrinfo(
 
     // A synchronous preflight hit (IP literal / hosts file) fires re-entrantly.
     let hostname_raw = unsafe { cstr_lossy(name) };
+    let hostname = match crate::mem::string_from(hostname_raw) {
+        Ok(name) => name,
+        Err(_) => {
+            on_addrinfo_reply(callback, arg, port, Err(ARES_ENOMEM));
+            return;
+        }
+    };
     let Some(client) = derive_client(channeldata, |e| on_addrinfo_reply(callback, arg, port, Err(e))) else { return; };
     let fut = client.getaddrinfo(
-        crate::mem::String::from(hostname_raw),
+        hostname,
         ai_family,
         ai_flags,
         ai_socktype,
@@ -508,7 +536,7 @@ fn send_raw_packet(
 /// EBADQUERY.
 fn serialize_send_record(
     rec: &dns_record::ares_dns_record_t,
-) -> Result<crate::mem::FallibleVec<u8>, crate::ffi::ares_status_t> {
+) -> Result<crate::mem::Vec<u8>, crate::ffi::ares_status_t> {
     match crate::core::dns_record::write_record(rec) {
         Ok(buf) => Ok(buf),
         Err(e) => Err(if e.code() == ARES_EBADRESP {
@@ -524,14 +552,14 @@ fn record_cache_key(rec: &dns_record::ares_dns_record_t) -> Option<CacheKey> {
     let (name, qtype, qclass) = rec.query_at(0)?;
     let name = name.to_string_lossy();
     let flags = rec.flags();
-    Some(CacheKey::new(
+    CacheKey::new(
         &name,
         qtype,
         qclass,
         rec.opcode(),
         flags & dns_record::ARES_FLAG_RD != 0,
         flags & dns_record::ARES_FLAG_CD != 0,
-    ))
+    ).ok()
 }
 
 /// Shared ares_send/ares_send_dnsrec path: preflight, cache probe, non-zero qid

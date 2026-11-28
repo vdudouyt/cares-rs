@@ -19,3 +19,43 @@ impl From<c_int> for AresError {
         AresError(code)
     }
 }
+
+impl From<fallible_collections2::ReserveError> for AresError {
+    fn from(_: fallible_collections2::ReserveError) -> Self {
+        crate::ffi::error::ARES_ENOMEM.into()
+    }
+}
+
+impl From<fallible_collections2::VecError> for AresError {
+    fn from(error: fallible_collections2::VecError) -> Self {
+        match error {
+            fallible_collections2::VecError::Reserve(_) => {
+                crate::ffi::error::ARES_ENOMEM.into()
+            }
+            _ => crate::ffi::error::ARES_EBADRESP.into(),
+        }
+    }
+}
+
+impl From<fallible_collections2::StringError> for AresError {
+    fn from(error: fallible_collections2::StringError) -> Self {
+        match error {
+            fallible_collections2::StringError::Reserve(_) => {
+                crate::ffi::error::ARES_ENOMEM.into()
+            }
+            _ => crate::ffi::error::ARES_EBADRESP.into(),
+        }
+    }
+}
+
+impl From<fallible_collections2::VecIndexError> for AresError {
+    fn from(_: fallible_collections2::VecIndexError) -> Self {
+        crate::ffi::error::ARES_EBADRESP.into()
+    }
+}
+
+impl From<fallible_collections2::IndexError> for AresError {
+    fn from(_: fallible_collections2::IndexError) -> Self {
+        crate::ffi::error::ARES_EBADRESP.into()
+    }
+}

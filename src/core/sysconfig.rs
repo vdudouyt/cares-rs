@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use crate::mem::{join, String, Vec};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct SysConfig {
     pub nameservers: Vec<(IpAddr, Option<u16>)>,
     // Parallel to `nameservers`.
@@ -52,10 +52,58 @@ impl Default for SysConfigOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
     MissingValue { keyword: String },
     InvalidNumber { keyword: String, value: String },
+    NoMemory,
+}
+
+impl From<fallible_collections2::ReserveError> for ParseError {
+    fn from(_: fallible_collections2::ReserveError) -> Self { ParseError::NoMemory }
+}
+impl From<fallible_collections2::VecError> for ParseError {
+    fn from(_: fallible_collections2::VecError) -> Self { ParseError::NoMemory }
+}
+impl From<fallible_collections2::StringError> for ParseError {
+    fn from(_: fallible_collections2::StringError) -> Self { ParseError::NoMemory }
+}
+
+impl Default for SysConfig {
+    fn default() -> Self {
+        SysConfig {
+            nameservers: crate::mem::empty_vec(),
+            tcp_ports: crate::mem::empty_vec(),
+            scopes: crate::mem::empty_vec(),
+            domain: None,
+            search: crate::mem::empty_vec(),
+            lookups: None,
+            sortlist: None,
+            options: SysConfigOptions::default(),
+        }
+    }
+}
+
+impl SysConfig {
+    pub(crate) fn try_clone(&self) -> Result<Self, crate::core::AresError> {
+        let alloc = crate::mem::allocator();
+        Ok(SysConfig {
+            nameservers: crate::mem::collect_vec(self.nameservers.iter().copied())?,
+            tcp_ports: crate::mem::collect_vec(self.tcp_ports.iter().copied())?,
+            scopes: crate::mem::collect_vec(self.scopes.iter().copied())?,
+            domain: self.domain.as_ref().map(|s| s.clone_in(alloc)).transpose()?,
+            search: {
+                let mut search = crate::mem::empty_vec();
+                for s in &self.search {
+                    search.push(s.clone_in(alloc)?)?;
+                }
+                search
+            },
+            lookups: self.lookups.as_ref().map(|s| s.clone_in(alloc)).transpose()?,
+            sortlist: self.sortlist.as_ref().map(|s| s.clone_in(alloc)).transpose()?,
+            options: self.options.clone(),
+        })
+    }
 }
 
 impl FromStr for SysConfig {
@@ -70,8 +118,8 @@ impl FromStr for SysConfig {
 
             let mut parts = line.split_whitespace();
             let Some(keyword) = parts.next() else { continue };
-            let rest = parts.collect::<Vec<_>>();
-            let [arg1, ..] = rest[..] else { return Err(ParseError::MissingValue { keyword: String::from(keyword) })  };
+            let rest = crate::mem::collect_vec(parts)?;
+            let [arg1, ..] = rest[..] else { return Err(ParseError::MissingValue { keyword: crate::mem::string_from(keyword)? })  };
 
             match keyword {
                 "nameserver" => {
@@ -79,22 +127,26 @@ impl FromStr for SysConfig {
                         // Skip invalid tokens rather than failing on a malformed
                         // resolv.conf (matches upstream).
                         if let Some(ns) = parse_ns_addr(tok) {
-                            conf.nameservers.push(ns);
-                            conf.tcp_ports.push(None);
-                            conf.scopes.push(0);
+                            conf.nameservers.push(ns)?;
+                            conf.tcp_ports.push(None)?;
+                            conf.scopes.push(0)?;
                         }
                     }
                 }
-                "domain" => conf.domain = Some(String::from(arg1)),
-                "search" => conf.search.extend(rest.iter().map(|s| String::from(*s))),
+                "domain" => conf.domain = Some(crate::mem::string_from(arg1)?),
+                "search" => {
+                    for token in &rest {
+                        conf.search.push(crate::mem::string_from(*token)?)?;
+                    }
+                }
                 "lookup" | "hostresorder" => {
-                    let lookups = parse_lookups(&rest);
+                    let lookups = parse_lookups(&rest)?;
                     if !lookups.is_empty() {
                         conf.lookups = Some(lookups);
                     }
                 }
-                "sortlist" => conf.sortlist = Some(join(&rest, " ")),
-                "options" => parse_options_into(&mut conf.options, &join(&rest, " "))?,
+                "sortlist" => conf.sortlist = Some(join(&rest, " ")?),
+                "options" => parse_options_into(&mut conf.options, &join(&rest, " ")?)?,
                 _ => continue,
             }
         }
@@ -105,8 +157,8 @@ impl FromStr for SysConfig {
 
 /// Map resolv.conf `lookup`/`hostresorder` tokens to upstream's compact
 /// order string (`b` = DNS, `f` = hosts file), de-duplicated in input order.
-fn parse_lookups(tokens: &[&str]) -> String {
-    let mut out = String::new();
+fn parse_lookups(tokens: &[&str]) -> Result<String, ParseError> {
+    let mut out = String::new_in(crate::mem::allocator());
     for token in tokens {
         let ch = if ["dns", "bind", "resolv", "resolve"].iter().any(|v| token.eq_ignore_ascii_case(v)) {
             Some('b')
@@ -117,11 +169,11 @@ fn parse_lookups(tokens: &[&str]) -> String {
         };
         if let Some(ch) = ch {
             if !out.contains(ch) {
-                out.push(ch);
+                out.push(ch)?;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -167,18 +219,24 @@ fn parse_options_into(opts: &mut SysConfigOptions, src: &str) -> Result<(), Pars
 
 fn take_num_arg<T: FromStr>(keyword: &str, val: &str) -> Result<T, ParseError> {
     match val {
-        "" => Err(ParseError::MissingValue { keyword: String::from(keyword) }),
-        _ => val.parse().map_err(|_| ParseError::InvalidNumber { keyword: String::from(keyword), value: String::from(val) }),
+        "" => Err(ParseError::MissingValue { keyword: crate::mem::string_from(keyword)? }),
+        _ => val.parse().map_err(|_| ParseError::InvalidNumber { keyword: crate::mem::string_from(keyword).unwrap_or_else(|_| crate::mem::string()), value: crate::mem::string_from(val).unwrap_or_else(|_| crate::mem::string()) }),
     }
     
 }
 
-pub fn apply_env_overrides(config: &mut SysConfig) {
+pub fn apply_env_overrides(config: &mut SysConfig) -> Result<(), ParseError> {
     if let Ok(Some(val)) = fallible_collections2::env::var_in("LOCALDOMAIN", crate::mem::allocator()) {
         let val = val.trim();
         if !val.is_empty() {
-            config.search = val.split_whitespace().map(String::from).collect();
-            config.domain = config.search.first().cloned();
+            config.search.clear();
+            for token in val.split_whitespace() {
+                config.search.push(crate::mem::string_from(token)?)?;
+            }
+            config.domain = match config.search.first() {
+                Some(domain) => Some(domain.clone_in(crate::mem::allocator())?),
+                None => None,
+            };
         }
     }
 
@@ -186,9 +244,10 @@ pub fn apply_env_overrides(config: &mut SysConfig) {
         let val = val.trim();
         if !val.is_empty() {
             let opts_str = val.strip_prefix("options").map(|s| s.trim_start()).unwrap_or(val);
-            let _ = parse_options_into(&mut config.options, opts_str);
+            parse_options_into(&mut config.options, opts_str)?;
         }
     }
+    Ok(())
 }
 
 pub fn parse_ns_addr(s: &str) -> Option<(IpAddr, Option<u16>)> {

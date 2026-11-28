@@ -203,11 +203,13 @@ impl UdpConn {
 /// socket died (frames read before the error are still returned).
 fn read_datagrams(sock: &AsyncSocket) -> (Vec<ByteBuf>, bool) {
     let drain = sock.get_ref().drain_safe();
-    let mut frames = Vec::new();
+    let mut frames = Vec::new_in(crate::mem::allocator());
     loop {
         match sock.read_datagram() {
             Ok(Some(frame)) => {
-                frames.push(frame);
+                if frames.push(frame).is_err() {
+                    return (frames, false);
+                }
                 // A caller-supplied socket may be blocking: one datagram per
                 // readiness cycle is safe; the next cycle drains the rest.
                 if !drain {
@@ -234,9 +236,11 @@ impl UdpPool {
     /// Return every pooled conn for dropping after the pool borrow ends (a socket
     /// close callback fires on the last drop).
     pub fn clear(&mut self) -> Vec<Conn> {
-        let mut retired = Vec::new();
+        let mut retired = crate::mem::empty_vec();
         for (_, mut list) in self.conns.drain() {
-            retired.append(&mut list);
+            if retired.append(&mut list).is_err() {
+                break;
+            }
         }
         retired
     }
@@ -245,12 +249,16 @@ impl UdpPool {
     /// for dropping after the pool borrow ends.
     #[must_use = "drop the evicted conns after releasing the pool borrow"]
     pub fn retain_servers(&mut self, keep: &[ServerId]) -> Vec<Conn> {
-        let gone: Vec<ServerId> = self.conns.keys().filter(|id| !keep.contains(id)).copied().collect();
-        gone.into_iter().filter_map(|id| self.conns.remove(&id)).flatten().collect()
+        let gone: Vec<ServerId> = crate::mem::collect_vec(
+            self.conns.keys().filter(|id| !keep.contains(id)).copied(),
+        ).unwrap_or_else(|_| crate::mem::empty_vec());
+        crate::mem::collect_vec(gone.into_iter().filter_map(|id| self.conns.remove(&id)).flatten())
+            .unwrap_or_else(|_| crate::mem::empty_vec())
     }
 
     pub fn insert(&mut self, server: ServerId, conn: Conn) {
-        self.conns.entry(server).or_default().push(conn);
+        let list = self.conns.entry(server).or_insert_with(crate::mem::empty_vec);
+        let _ = list.push(conn);
     }
 
     /// Any pooled conn for `server` hit a hard socket error, so a sibling's
@@ -268,12 +276,12 @@ impl UdpPool {
         conn: &Conn,
     ) -> Vec<Conn> {
         let Some(list) = self.conns.get_mut(&server) else {
-            return Vec::new();
+            return Vec::new_in(crate::mem::allocator());
         };
-        let mut removed = Vec::new();
+        let mut removed = Vec::new_in(crate::mem::allocator());
         list.retain(|c| {
             if Rc::ptr_eq(c, conn) {
-                removed.push(c.clone());
+                let _ = removed.push(c.clone());
                 false
             } else {
                 true
@@ -303,7 +311,7 @@ impl UdpPool {
             || (dead && idle && !dead_grace)
             || (!dead && !stayopen && idle);
         if !retire {
-            return Vec::new();
+            return Vec::new_in(crate::mem::allocator());
         }
         self.remove(server, conn)
     }
@@ -317,12 +325,13 @@ impl UdpPool {
         max_queries: usize,
         stayopen: bool,
     ) -> Checkout {
-        let mut retired = Vec::new();
+        let mut retired = Vec::new_in(crate::mem::allocator());
         let Some(list) = self.conns.get_mut(&server) else {
             return (None, retired);
         };
-        let mut kept = Vec::with_capacity(list.len());
-        for conn in std::mem::take(list) {
+        let mut kept = Vec::with_capacity_in(list.len(), crate::mem::allocator())
+            .unwrap_or_else(|_| crate::mem::empty_vec());
+        for conn in std::mem::replace(list, crate::mem::empty_vec()) {
             let conn_state = conn.borrow();
             let retire = if conn_state.exhausted(max_queries) {
                 true
@@ -333,9 +342,11 @@ impl UdpPool {
             };
             drop(conn_state);
             if retire {
-                retired.push(conn);
-            } else {
-                kept.push(conn);
+                if retired.push(conn).is_err() {
+                    break;
+                }
+            } else if kept.push(conn).is_err() {
+                break;
             }
         }
         *list = kept;
@@ -481,7 +492,7 @@ mod tests {
     #[test]
     fn sibling_routing_wakes_target() {
         let uc = UdpConn::new(
-            sock(QueueSock { queued: RefCell::new(VecDeque::from(vec![crate::mem::Vec::from([0x12, 0x34, 0xAA])])) }),
+            sock(QueueSock { queued: RefCell::new(VecDeque::from(vec![crate::mem::Vec::from(crate::mem::vec_from_array([0x12, 0x34, 0xAA]).unwrap())])) }),
             false,
         ).unwrap();
         let b = std::sync::Arc::new(Flag(Default::default()));

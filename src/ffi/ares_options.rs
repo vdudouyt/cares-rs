@@ -10,7 +10,7 @@ use crate::core::async_client::DecodedOptions;
 use crate::ffi::channel::ChannelData;
 use crate::ffi::channel::channel_access;
 use crate::ares_socket_t;
-use crate::mem::{String, Vec};
+use crate::mem::Vec;
 
 /// Upstream's private sortlist pattern (address + prefix length), mirrored
 /// exactly because `ares_save_options` exposes its layout.
@@ -96,7 +96,7 @@ impl Default for ares_options {
 
 /// Decode `ARES_OPT_SORTLIST` patterns; invalid families/masks are rejected.
 fn decode_sortlist(patterns: &[apattern]) -> Result<Vec<(IpAddr, u8)>, c_int> {
-    let mut out = Vec::with_capacity(patterns.len());
+    let mut out = Vec::with_capacity_in(patterns.len(), crate::mem::allocator()).map_err(|_| ARES_ENOMEM)?;
     for pattern in patterns {
         let (ip, max) = match pattern.addr.family {
             libc::AF_INET => {
@@ -112,7 +112,7 @@ fn decode_sortlist(patterns: &[apattern]) -> Result<Vec<(IpAddr, u8)>, c_int> {
         if pattern.mask > max {
             return Err(ARES_EBADSTR);
         }
-        out.push((ip, pattern.mask));
+        out.push((ip, pattern.mask)).map_err(|_| ARES_ENOMEM)?;
     }
     Ok(out)
 }
@@ -237,45 +237,48 @@ fn init_options_from(
             && !options.servers.is_null()
             && options.nservers > 0
         {
-            unsafe { std::slice::from_raw_parts(options.servers, options.nservers as usize) }
-                .iter()
-                .map(|server| Ipv4Addr::from(u32::from_be(server.s_addr)))
-                .collect()
+            crate::mem::collect_vec(
+                unsafe { std::slice::from_raw_parts(options.servers, options.nservers as usize) }
+                    .iter()
+                    .map(|server| Ipv4Addr::from(u32::from_be(server.s_addr))),
+            ).map_err(|_| ARES_ENOMEM)?
         } else {
             // Upstream treats `nservers <= 0` as "not supplied".
-            Vec::new()
+            Vec::new_in(crate::mem::allocator())
         },
         domains: if optmask & ARES_OPT_DOMAINS != 0 && !options.domains.is_null() {
             if options.ndomains > 0 {
                 let domains =
                     unsafe { std::slice::from_raw_parts(options.domains, options.ndomains as usize) };
-                Some(
-                    domains
-                        .iter()
-                        .map(|&p| String::from_utf8_lossy(unsafe { CStr::from_ptr(p) }.to_bytes()))
-                        .collect(),
-                )
+                let mut out = crate::mem::empty_vec();
+                for &p in domains {
+                    out.push(
+                        crate::mem::string_from_utf8_lossy(unsafe { CStr::from_ptr(p) }.to_bytes())
+                            .map_err(|_| ARES_ENOMEM)?,
+                    ).map_err(|_| ARES_ENOMEM)?;
+                }
+                Some(out)
             } else {
                 // `ndomains <= 0` is "not supplied"; never build a slice from
                 // a negative or huge length.
-                Some(Vec::new())
+                Some(Vec::new_in(crate::mem::allocator()))
             }
         } else {
             None
         },
         lookups: if optmask & ARES_OPT_LOOKUPS != 0 && !options.lookups.is_null() {
-            Some(String::from_utf8_lossy(unsafe { CStr::from_ptr(options.lookups) }.to_bytes()))
+            Some(crate::mem::string_from_utf8_lossy(unsafe { CStr::from_ptr(options.lookups) }.to_bytes()).map_err(|_| ARES_ENOMEM)?)
         } else {
             None
         },
         sortlist: decoded_sortlist,
         resolvconf_path: if optmask & ARES_OPT_RESOLVCONF != 0 && !options.resolvconf_path.is_null() {
-            Some(String::from_utf8_lossy(unsafe { CStr::from_ptr(options.resolvconf_path) }.to_bytes()))
+            Some(crate::mem::string_from_utf8_lossy(unsafe { CStr::from_ptr(options.resolvconf_path) }.to_bytes()).map_err(|_| ARES_ENOMEM)?)
         } else {
             None
         },
         hosts_path: if optmask & ARES_OPT_HOSTS_FILE != 0 && !options.hosts_path.is_null() {
-            Some(String::from_utf8_lossy(unsafe { CStr::from_ptr(options.hosts_path) }.to_bytes()))
+            Some(crate::mem::string_from_utf8_lossy(unsafe { CStr::from_ptr(options.hosts_path) }.to_bytes()).map_err(|_| ARES_ENOMEM)?)
         } else {
             None
         },
@@ -306,7 +309,10 @@ fn init_options_from(
     };
 
     let resolvconf = if optmask & ARES_OPT_RESOLVCONF != 0 {
-        decoded.resolvconf_path.clone()
+        decoded.resolvconf_path.as_ref()
+            .map(|s| s.clone_in(crate::mem::allocator()))
+            .transpose()
+            .map_err(|_| ARES_ENOMEM)?
     } else {
         None
     };
@@ -355,7 +361,7 @@ fn save_socket_options(channeldata: &ChannelData, out: *mut ares_options, mask: 
 /// Decode `ARES_OPT_SORTLIST`; `Some(empty)` means explicit `nsort == 0` (clears).
 fn decode_sortlist_options(options: &ares_options) -> Result<Option<Vec<(IpAddr, u8)>>, c_int> {
     if options.nsort <= 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(Vec::new_in(crate::mem::allocator())));
     }
     if options.sortlist.is_null() {
         return Err(ARES_EBADSTR);

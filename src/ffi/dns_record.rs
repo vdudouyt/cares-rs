@@ -730,9 +730,9 @@ pub unsafe extern "C" fn ares_dns_rr_set_bin(
     // Copied out first: `val` may point into this RR's own ABINP cache
     // (get_bin -> set_bin), which the setter frees; no borrow of it may be live
     // across that call.
-    let data = match crate::mem::FallibleVec::copy_from(if len == 0 { &[] } else {
+    let data = match crate::mem::Vec::from_slice_in(if len == 0 { &[] } else {
         unsafe { std::slice::from_raw_parts(val, len) }
-    }) {
+    }, crate::mem::allocator()) {
         Ok(data) => data,
         Err(_) => return ARES_ENOMEM,
     };
@@ -753,9 +753,9 @@ pub unsafe extern "C" fn ares_dns_rr_set_opt(
     if rr.is_null() {
         return ARES_EFORMERR;
     }
-    let data = match crate::mem::FallibleVec::copy_from(if val.is_null() || val_len == 0 { &[] } else {
+    let data = match crate::mem::Vec::from_slice_in(if val.is_null() || val_len == 0 { &[] } else {
         unsafe { std::slice::from_raw_parts(val, val_len) }
-    }) {
+    }, crate::mem::allocator()) {
         Ok(data) => data,
         Err(_) => return ARES_ENOMEM,
     };
@@ -1127,9 +1127,9 @@ pub unsafe extern "C" fn ares_dns_rr_add_abin(
         return ARES_EFORMERR;
     }
     // Copied out first (see ares_dns_rr_set_bin): `val` may alias this RR's cache.
-    let data = match crate::mem::FallibleVec::copy_from(if len == 0 { &[] } else {
+    let data = match crate::mem::Vec::from_slice_in(if len == 0 { &[] } else {
         unsafe { std::slice::from_raw_parts(val, len) }
-    }) {
+    }, crate::mem::allocator()) {
         Ok(data) => data,
         Err(_) => return ARES_ENOMEM,
     };

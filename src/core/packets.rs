@@ -84,6 +84,7 @@ impl DnsHeader {
     }
 
     #[cfg(test)]
+    #[allow(unused_must_use)]
     pub fn write<B: BufMut>(&self, b: &mut B) {
         b.put_u16(self.transaction_id);
         b.put_u16(self.flags);
@@ -117,6 +118,7 @@ impl<'a> DnsQuery<'a> {
         Some(DnsQuery { name: label.name, qtype, qclass })
     }
     #[cfg(test)]
+    #[allow(unused_must_use)]
     pub fn write<B: BufMut>(&self, b: &mut B) {
         for label in &self.name {
             b.put_u8(label.len() as u8);
@@ -175,7 +177,7 @@ impl<'a> DnsLabel<'a> {
         Some(DnsLabel { name, offset })
     }
     pub(crate) fn build_string(&self, main_buf: &[u8]) -> Option<String> {
-        let mut result = String::new();
+        let mut result = String::new_in(crate::mem::allocator());
         self.write_to(main_buf, &mut result).ok()?;
         Some(result)
     }
@@ -204,9 +206,9 @@ impl<'a> DnsLabel<'a> {
     }
 
     pub(crate) fn try_cstring(&self, packet: &[u8]) -> Result<crate::mem::CString, i32> {
-        let mut out = crate::mem::FallibleString::new();
+        let mut out = crate::mem::String::new_in(crate::mem::allocator());
         self.write_to(packet, &mut out).map_err(|e| e.code())?;
-        crate::mem::CString::from_string(out).map_err(|e| e.code())
+        crate::mem::CString::from_string(out.as_str()).map_err(|e| e.code())
     }
     /// `build_string` as a C string; None when the name has an embedded NUL.
     pub(crate) fn build_cstring(&self, main_buf: &[u8]) -> Option<CString> {
@@ -365,9 +367,9 @@ impl<'a> Parser<'a> for TxtReply<'a> {
             let length = first.len();
             return Some(TxtReply { txt: TxtData::Borrowed(first), length });
         }
-        let mut joined = String::from(first);
+        let mut joined = crate::mem::string_from(first).ok()?;
         while buf.remaining() > 0 {
-            joined.push_str(parse_prefixed_str(buf)?);
+            joined.push_str(parse_prefixed_str(buf)?).ok()?;
         }
         let length = joined.len();
         Some(TxtReply { txt: TxtData::Owned(joined), length })
@@ -541,6 +543,7 @@ pub fn buf_to_ip(buf: &[u8]) -> Result<IpAddr, &'static str> {
 }
 
 #[cfg(test)]
+#[allow(unused_must_use)]
 mod tests {
     use super::*;
     #[test]
@@ -568,7 +571,7 @@ mod tests {
             nscount: 0,
             arcount: 0
         };
-        let mut vec = crate::mem::ByteBuf::new();
+        let mut vec = crate::mem::Vec::new_in(crate::mem::allocator());
         header.write(&mut vec);
         let expected = b"\x8a\x70\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00";
         assert_eq!(vec, expected);
@@ -647,7 +650,7 @@ mod tests {
     #[test]
     fn test_write_dns_query() {
         let question = DnsQuery::new("google.com", 1, 1);
-        let mut vec = crate::mem::ByteBuf::new();
+        let mut vec = crate::mem::Vec::new_in(crate::mem::allocator());
         question.write(&mut vec);
         assert_eq!(vec, b"\x06\x67\x6f\x6f\x67\x6c\x65\x03\x63\x6f\x6d\x00\x00\x01\x00\x01");
     }
@@ -694,7 +697,7 @@ mod tests {
             queries: vec![query],
             answers: vec![],
         };
-        let mut vec = crate::mem::ByteBuf::new();
+        let mut vec = crate::mem::Vec::new_in(crate::mem::allocator());
         frame.write(&mut vec);
         assert_eq!(&vec[..], b"\x8a\x70\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06\x67\x6f\x6f\x67\x6c\x65\x03\x63\x6f\x6d\x00\x00\x01\x00\x01");
     }

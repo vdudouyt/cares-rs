@@ -76,11 +76,11 @@ fn questions(buf: &[u8]) -> Option<Vec<(String, u16, u16)>> {
     let count = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     // Each question needs a root label plus type/class (5 bytes), so a huge
     // attacker-supplied count cannot reserve unbounded memory.
-    let mut out = Vec::with_capacity(count.min(buf.len() / 5));
+    let mut out = Vec::with_capacity_in(count.min(buf.len() / 5), crate::mem::allocator()).ok()?;
     let mut pos = 12usize;
     for _ in 0..count {
         let name = crate::core::dns_record::parse_dns_name(buf, &mut pos).ok()?;
-        let mut name_owned = String::new();
+        let mut name_owned = String::new_in(crate::mem::allocator());
         std::fmt::Write::write_fmt(&mut name_owned, format_args!("{name}")).ok()?;
         let name = name_owned;
         if pos + 4 > buf.len() {
@@ -89,7 +89,7 @@ fn questions(buf: &[u8]) -> Option<Vec<(String, u16, u16)>> {
         let qtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
         let qclass = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]);
         pos += 4;
-        out.push((name, qtype, qclass));
+        out.push((name, qtype, qclass)).ok()?;
     }
     Some(out)
 }
@@ -111,16 +111,16 @@ pub fn is_onion_domain(name: &str) -> bool {
     b.len() >= 6 && b[b.len() - 6..].eq_ignore_ascii_case(b".onion") || b.eq_ignore_ascii_case(b"onion")
 }
 
-fn append_domain(name: &str, domain: &str) -> String {
-    let mut out = String::from(name);
-    out.push_str(".");
-    out.push_str(domain);
-    out
+fn append_domain(name: &str, domain: &str) -> Result<String, crate::core::AresError> {
+    let mut out = crate::mem::string_from(name)?;
+    out.push_str(".")?;
+    out.push_str(domain)?;
+    Ok(out)
 }
 
 /// Ordered names a lookup tries: current name, pending search domains, then a
 /// bare-name fallback.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SearchPlan {
     pub base_name: String,
     pub current: String,
@@ -130,51 +130,57 @@ pub struct SearchPlan {
 impl SearchPlan {
     /// Trailing dot (or `no_search`) suppresses search; at or above `ndots` the
     /// bare name is tried first, below it the first search domain is appended.
-    pub fn for_search(name_str: &str, ndots: u32, search: &[String], no_search: bool) -> Self {
+    pub fn for_search(
+        name_str: &str,
+        ndots: u32,
+        search: &[String],
+        no_search: bool,
+    ) -> Result<Self, crate::core::AresError> {
         let has_trailing_dot = name_str.ends_with('.');
         let name_clean = name_str.strip_suffix('.').unwrap_or(name_str);
         let dot_count = name_clean.chars().filter(|&c| c == '.').count() as u32;
 
-        let mut domains = Vec::new();
-        let mut current = String::from(name_clean);
+        let mut domains = crate::mem::empty_vec();
+        let mut current = crate::mem::string_from(name_clean)?;
 
         if !has_trailing_dot && !no_search && !search.is_empty() {
-            if dot_count >= ndots {
-                domains = Vec::from_slice(search);
-            } else {
-                domains = Vec::from_slice(search);
-                let first_domain = domains.remove(0);
-                current = append_domain(name_clean, &first_domain);
+            for domain in search {
+                domains.push(domain.clone_in(crate::mem::allocator())?)?;
+            }
+            if dot_count < ndots {
+                let first_domain = domains.remove(0)?;
+                current = append_domain(name_clean, &first_domain)?;
             }
         }
 
-        SearchPlan { base_name: String::from(name_clean), current, domains }
+        Ok(SearchPlan { base_name: crate::mem::string_from(name_clean)?, current, domains })
     }
 
     /// Move to the next name; the bare base name is tried exactly once.
-    pub fn advance(&mut self) -> Option<String> {
+    pub fn advance(&mut self) -> Result<Option<String>, crate::core::AresError> {
         if !self.domains.is_empty() {
-            let next_domain = self.domains.remove(0);
-            let new_hostname = append_domain(&self.base_name, &next_domain);
-            self.current = new_hostname.clone();
-            Some(new_hostname)
+            let next_domain = self.domains.remove(0)?;
+            let new_hostname = append_domain(&self.base_name, &next_domain)?;
+            self.current = new_hostname.clone_in(crate::mem::allocator())?;
+            Ok(Some(new_hostname))
         } else if self.current != self.base_name && !self.base_name.is_empty() {
-            let bare_name = self.base_name.clone();
-            self.current = bare_name.clone();
-            self.base_name = String::new(); // Prevent infinite recursion
-            Some(bare_name)
+            let bare_name = self.base_name.clone_in(crate::mem::allocator())?;
+            self.current = bare_name.clone_in(crate::mem::allocator())?;
+            self.base_name = String::new_in(crate::mem::allocator()); // Prevent infinite recursion
+            Ok(Some(bare_name))
         } else {
-            None
+            Ok(None)
         }
     }
 
     /// The full ordered candidate list (`current`, then each `advance`).
-    pub fn into_names(mut self) -> Vec<String> {
-        let mut names = Vec::from([self.current.clone()]);
-        while let Some(n) = self.advance() {
-            names.push(n);
+    pub fn into_names(mut self) -> Result<Vec<String>, crate::core::AresError> {
+        let mut names = crate::mem::empty_vec();
+        names.push(self.current.clone_in(crate::mem::allocator())?)?;
+        while let Some(n) = self.advance()? {
+            names.push(n)?;
         }
-        names
+        Ok(names)
     }
 }
 
@@ -274,10 +280,15 @@ struct ServerStats {
 /// that survives a server-list change keeps its stats. `order` is the current
 /// list in config order; mutators on an ID that is no longer current (a lookup
 /// from before a change) are no-ops.
-#[derive(Default)]
 pub struct ServerHealth {
     order: Vec<ServerId>,
     stats: HashMap<ServerId, ServerStats>,
+}
+
+impl Default for ServerHealth {
+    fn default() -> Self {
+        Self { order: crate::mem::empty_vec(), stats: HashMap::new() }
+    }
 }
 
 impl ServerHealth {
@@ -297,13 +308,14 @@ impl ServerHealth {
 
     /// Adopt a new server list: kept IDs keep their stats, new ones start
     /// healthy, removed ones are dropped.
-    pub fn sync(&mut self, order: &[ServerId]) {
+    pub fn sync(&mut self, order: &[ServerId]) -> Result<(), crate::core::AresError> {
         let mut stats = HashMap::with_capacity(order.len());
         for &id in order {
             stats.insert(id, self.stats.get(&id).copied().unwrap_or_default());
         }
-        self.order = Vec::from_slice(order);
+        self.order = crate::mem::collect_vec(order.iter().copied())?;
         self.stats = stats;
+        Ok(())
     }
 
     /// `ares_dup`: take `src`'s failure counts position by position (the copy
@@ -385,18 +397,18 @@ impl ServerHealth {
 impl ServerHealth {
     /// A fresh healthy list `ServerId::test(0)..ServerId::test(n)`.
     pub fn reset(&mut self, n: usize) {
-        self.sync(&(0..n).map(ServerId::test).collect::<Vec<_>>());
+        self.sync(&crate::mem::collect_vec((0..n).map(ServerId::test)).unwrap()).unwrap();
     }
 
     pub fn failure_counts(&self) -> Vec<u32> {
-        self.order.iter().map(|&id| self.failures(id)).collect()
+        crate::mem::collect_vec(self.order.iter().map(|&id| self.failures(id))).unwrap()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mem::{vec, String};
+    use crate::mem::vec;
 
     #[test]
     fn summarize_short_buffers() {
@@ -426,16 +438,16 @@ mod tests {
 
     fn message(questions: &[(&str, u16, u16)]) -> Vec<u8> {
         let mut buf = vec![0x12, 0x34, 0x01, 0x00];
-        buf.extend_from_slice(&(questions.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&[0; 6]);
+        buf.extend_from_slice(&(questions.len() as u16).to_be_bytes()).unwrap();
+        buf.extend_from_slice(&[0; 6]).unwrap();
         for &(name, qtype, qclass) in questions {
             for label in name.split('.').filter(|label| !label.is_empty()) {
-                buf.push(label.len() as u8);
-                buf.extend_from_slice(label.as_bytes());
+                buf.push(label.len() as u8).unwrap();
+                buf.extend_from_slice(label.as_bytes()).unwrap();
             }
-            buf.push(0);
-            buf.extend_from_slice(&qtype.to_be_bytes());
-            buf.extend_from_slice(&qclass.to_be_bytes());
+            buf.push(0).unwrap();
+            buf.extend_from_slice(&qtype.to_be_bytes()).unwrap();
+            buf.extend_from_slice(&qclass.to_be_bytes()).unwrap();
         }
         buf
     }
@@ -469,39 +481,39 @@ mod tests {
 
     #[test]
     fn search_plan_low_dots_appends_first_domain() {
-        let search = vec!["a.com", "b.com"].into_iter().map(String::from).collect::<Vec<_>>();
-        let mut p = SearchPlan::for_search("www", 1, &search, false);
+        let search = crate::mem::collect_vec(["a.com", "b.com"].into_iter().map(|s| crate::mem::string_from(s).unwrap())).unwrap();
+        let mut p = SearchPlan::for_search("www", 1, &search, false).unwrap();
         assert_eq!(p.current, "www.a.com");
-        assert_eq!(p.advance(), Some(String::from("www.b.com")));
-        assert_eq!(p.advance(), Some(String::from("www"))); // bare-name fallback
-        assert_eq!(p.advance(), None);
+        assert_eq!(p.advance().unwrap(), Some(crate::mem::string_from("www.b.com").unwrap()));
+        assert_eq!(p.advance().unwrap(), Some(crate::mem::string_from("www").unwrap())); // bare-name fallback
+        assert_eq!(p.advance().unwrap(), None);
     }
 
     #[test]
     fn search_plan_high_dots_tries_bare_first() {
-        let search = vec!["a.com"].into_iter().map(String::from).collect::<Vec<_>>();
-        let mut p = SearchPlan::for_search("x.y", 1, &search, false);
+        let search = crate::mem::collect_vec(["a.com"].into_iter().map(|s| crate::mem::string_from(s).unwrap())).unwrap();
+        let mut p = SearchPlan::for_search("x.y", 1, &search, false).unwrap();
         assert_eq!(p.current, "x.y");
-        assert_eq!(p.advance(), Some(String::from("x.y.a.com")));
+        assert_eq!(p.advance().unwrap(), Some(crate::mem::string_from("x.y.a.com").unwrap()));
         // current != base ("x.y.a.com" vs "x.y") -> bare fallback fires once
-        assert_eq!(p.advance(), Some(String::from("x.y")));
-        assert_eq!(p.advance(), None);
+        assert_eq!(p.advance().unwrap(), Some(crate::mem::string_from("x.y").unwrap()));
+        assert_eq!(p.advance().unwrap(), None);
     }
 
     #[test]
     fn search_plan_trailing_dot_suppresses_search() {
-        let search = vec!["a.com"].into_iter().map(String::from).collect::<Vec<_>>();
-        let mut p = SearchPlan::for_search("www.example.", 1, &search, false);
+        let search = crate::mem::collect_vec(["a.com"].into_iter().map(|s| crate::mem::string_from(s).unwrap())).unwrap();
+        let mut p = SearchPlan::for_search("www.example.", 1, &search, false).unwrap();
         assert_eq!(p.current, "www.example");
-        assert_eq!(p.advance(), None);
+        assert_eq!(p.advance().unwrap(), None);
     }
 
     #[test]
     fn search_plan_no_search_uses_name_as_is() {
-        let search = vec!["a.com"].into_iter().map(String::from).collect::<Vec<_>>();
-        let mut p = SearchPlan::for_search("www", 1, &search, true);
+        let search = crate::mem::collect_vec(["a.com"].into_iter().map(|s| crate::mem::string_from(s).unwrap())).unwrap();
+        let mut p = SearchPlan::for_search("www", 1, &search, true).unwrap();
         assert_eq!(p.current, "www");
-        assert_eq!(p.advance(), None);
+        assert_eq!(p.advance().unwrap(), None);
     }
 
     #[test]
