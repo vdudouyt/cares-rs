@@ -3,6 +3,7 @@
 
 use std::time::Instant;
 
+use crate::ffi::error::ARES_ENOMEM;
 use crate::mem::ByteBuf;
 use arrayvec::ArrayVec;
 
@@ -164,7 +165,9 @@ pub(crate) fn strip_opt(buf: &mut ByteBuf) -> bool {
     if opt.rr_start > opt.rr_end || opt.rr_end > buf.len() {
         return false;
     }
-    replace_range(buf, opt.rr_start..opt.rr_end, &[]);
+    if replace_range(buf, opt.rr_start..opt.rr_end, &[]).is_err() {
+        return false;
+    }
     buf[10..12].copy_from_slice(&(arcount - 1).to_be_bytes());
     true
 }
@@ -199,45 +202,46 @@ pub(crate) fn cookie_option(buf: &[u8]) -> Option<&[u8]> {
 
 /// Replace (or remove, when `cookie` is `None`) the COOKIE option in an
 /// existing OPT, preserving all other options. A missing OPT is a no-op;
-/// malformed lists or a message over the 16-bit length limit return false.
-pub(crate) fn set_cookie_option(buf: &mut ByteBuf, cookie: Option<&[u8]>) -> bool {
-    let Some(opt) = find_opt(buf) else { return true };
-    let Some(old_rdata) = opt.rdata(buf) else { return false };
+/// malformed lists or a message over the 16-bit length limit return
+/// `Ok(false)`, while an allocation failure returns `ARES_ENOMEM`.
+pub(crate) fn set_cookie_option(buf: &mut ByteBuf, cookie: Option<&[u8]>) -> Result<bool, i32> {
+    let Some(opt) = find_opt(buf) else { return Ok(true) };
+    let Some(old_rdata) = opt.rdata(buf) else { return Ok(false) };
 
     let Ok(mut new_rdata) = ByteBuf::with_capacity_in(
         old_rdata.len() + cookie.map_or(0, |c| 4 + c.len()),
         crate::mem::allocator(),
     ) else {
-        return false;
+        return Err(ARES_ENOMEM);
     };
     let mut rest = old_rdata;
     while !rest.is_empty() {
         if rest.len() < 4 {
-            return false;
+            return Ok(false);
         }
         let code = u16::from_be_bytes([rest[0], rest[1]]);
         let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
         if rest.get(4..4 + len).is_none() {
-            return false;
+            return Ok(false);
         }
         if code != OPT_COOKIE && new_rdata.extend_from_slice(&rest[..4 + len]).is_err() {
-            return false;
+            return Err(ARES_ENOMEM);
         }
         rest = &rest[4 + len..];
     }
     if let Some(cookie) = cookie {
         if cookie.len() > u16::MAX as usize {
-            return false;
+            return Ok(false);
         }
         if new_rdata.extend_from_slice(&OPT_COOKIE.to_be_bytes()).is_err()
             || new_rdata.extend_from_slice(&(cookie.len() as u16).to_be_bytes()).is_err()
             || new_rdata.extend_from_slice(cookie).is_err()
         {
-            return false;
+            return Err(ARES_ENOMEM);
         }
     }
     if new_rdata.len() > u16::MAX as usize {
-        return false;
+        return Ok(false);
     }
     // The whole message (RDATA can grow or shrink) must stay within the 16-bit
     // DNS/TCP length field.
@@ -246,40 +250,38 @@ pub(crate) fn set_cookie_option(buf: &mut ByteBuf, cookie: Option<&[u8]>) -> boo
         .checked_sub(opt.rdata_len)
         .and_then(|n| n.checked_add(new_rdata.len()))
     else {
-        return false;
+        return Ok(false);
     };
     if new_total > u16::MAX as usize {
-        return false;
+        return Ok(false);
     }
 
     let rdlen_offset = opt.rdata_offset.wrapping_sub(2);
     if buf.get(rdlen_offset..rdlen_offset + 2).is_none() {
-        return false;
+        return Ok(false);
     }
-    if !replace_range(buf, opt.rdata_offset..opt.rdata_offset + opt.rdata_len, &new_rdata) {
-        return false;
-    }
-    let Some(slot) = buf.get_mut(rdlen_offset..rdlen_offset + 2) else { return false };
+    replace_range(buf, opt.rdata_offset..opt.rdata_offset + opt.rdata_len, &new_rdata)?;
+    let Some(slot) = buf.get_mut(rdlen_offset..rdlen_offset + 2) else { return Ok(false) };
     slot.copy_from_slice(&(new_rdata.len() as u16).to_be_bytes());
-    true
+    Ok(true)
 }
 
 /// Replace `range` with `data`, preserving order. The allocator-backed Vec
-/// cannot use `splice`/`drain` on stable Rust. False means the grow allocation
-/// failed; the buffer is untouched.
-fn replace_range(buf: &mut ByteBuf, range: std::ops::Range<usize>, data: &[u8]) -> bool {
+/// cannot use `splice`/`drain` on stable Rust. On allocation failure the
+/// buffer is untouched and `ARES_ENOMEM` is returned.
+fn replace_range(buf: &mut ByteBuf, range: std::ops::Range<usize>, data: &[u8]) -> Result<(), i32> {
     let old_len = buf.len();
     let removed = range.len();
     let new_len = old_len - removed + data.len();
     if data.len() > removed && buf.resize(new_len, 0).is_err() {
-        return false;
+        return Err(ARES_ENOMEM);
     }
     if data.len() != removed {
         buf.copy_within(range.end..old_len, range.start + data.len());
     }
     buf[range.start..range.start + data.len()].copy_from_slice(data);
     buf.truncate(new_len);
-    true
+    Ok(())
 }
 
 /// Cookie support state for one server (upstream `ares_cookie_t`, minus timers).
@@ -452,11 +454,11 @@ mod tests {
 
         let mut too_big = make(65530);
         let original = too_big.clone_in(crate::mem::allocator()).unwrap();
-        assert!(!set_cookie_option(&mut too_big, Some(&[1u8; 8])));
+        assert_eq!(set_cookie_option(&mut too_big, Some(&[1u8; 8])), Ok(false));
         assert_eq!(too_big, original, "failed append must not truncate/mutate");
 
         let mut fits = make(65520);
-        assert!(set_cookie_option(&mut fits, Some(&[1u8; 8])));
+        assert_eq!(set_cookie_option(&mut fits, Some(&[1u8; 8])), Ok(true));
         assert_eq!(fits.len(), 65532);
         assert_eq!(cookie_option(&fits), Some(&[1u8; 8][..]));
     }
@@ -498,15 +500,15 @@ mod tests {
         let custom = [0x00, 0x03, 0x00, 0x02, 0xAA, 0xBB];
         let mut rdata = ByteBuf::from_slice_in(&custom, crate::mem::allocator()).unwrap();
         rdata.extend_from_slice(&[0x00, 0x0A, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8]);
-        replace_range(&mut q, opt.rdata_offset..opt.rdata_offset + opt.rdata_len, &rdata);
+        replace_range(&mut q, opt.rdata_offset..opt.rdata_offset + opt.rdata_len, &rdata).unwrap();
         let rdlen_off = opt.rdata_offset - 2;
         q[rdlen_off..rdlen_off + 2].copy_from_slice(&18u16.to_be_bytes());
 
         assert_eq!(cookie_option(&q), Some(&[1, 2, 3, 4, 5, 6, 7, 8][..]));
-        set_cookie_option(&mut q, Some(&[9, 9, 9, 9, 9, 9, 9, 9, 1, 2]));
+        set_cookie_option(&mut q, Some(&[9, 9, 9, 9, 9, 9, 9, 9, 1, 2])).unwrap();
         assert_eq!(cookie_option(&q), Some(&[9, 9, 9, 9, 9, 9, 9, 9, 1, 2][..]));
         assert_eq!(&find_opt(&q).and_then(|o| o.rdata(&q)).unwrap()[..6], &custom);
-        set_cookie_option(&mut q, None);
+        set_cookie_option(&mut q, None).unwrap();
         assert_eq!(cookie_option(&q), None);
         assert_eq!(&find_opt(&q).and_then(|o| o.rdata(&q)).unwrap()[..6], &custom);
     }
@@ -520,7 +522,7 @@ mod tests {
             let _ = cookie_option(&buf);
             let _ignored = extended_rcode(&buf, 0);
             let _ = strip_opt(&mut buf);
-            set_cookie_option(&mut buf, Some(&[1, 2, 3]));
+            let _ = set_cookie_option(&mut buf, Some(&[1, 2, 3]));
         }
     }
 
@@ -552,7 +554,7 @@ mod tests {
     fn response_with_cookie(cookie: &[u8]) -> ByteBuf {
         let mut resp = crate::mem::vec_from_array([0, 1, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         assert!(append_opt(&mut resp, 1280));
-        set_cookie_option(&mut resp, Some(cookie));
+        set_cookie_option(&mut resp, Some(cookie)).unwrap();
         resp
     }
 

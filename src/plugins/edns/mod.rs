@@ -169,9 +169,9 @@ impl Plugin for EdnsPlugin {
 /// Set (or remove) the packet's COOKIE option; `ARES_EFORMERR` when the
 /// rewrite would exceed the 16-bit DNS limit.
 fn set_cookie(packet: &mut crate::mem::ByteBuf, cookie: Option<&[u8]>) -> Result<(), c_int> {
-    if wire::set_cookie_option(packet, cookie) {
-        Ok(())
-    } else {
-        Err(ARES_EFORMERR)
+    match wire::set_cookie_option(packet, cookie) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ARES_EFORMERR),
+        Err(status) => Err(status),
     }
 }
