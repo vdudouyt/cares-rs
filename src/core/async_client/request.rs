@@ -452,19 +452,19 @@ impl AsyncClient {
                     sock.get_ref().connect(s.tcp_addr())?;
                     let c = TcpConn::new(sock)?;
                     if current {
-                        let replaced = self.shared.tcp_pool.borrow_mut().insert(s, c.clone());
+                        let replaced = self.shared.tcp_pool.borrow_mut().insert(s, c.clone())?;
                         drop(replaced); // after the borrow: closing may fire C callbacks
                     }
                     Ok(c)
                 });
-                checked_out.map(|c| Conn::shared(c, qid))
+                checked_out.and_then(|c| Conn::shared(c, qid).map_err(Into::into))
             } else {
                 // Checkout an existing shared datagram conn (pruning idle ones when
                 // not staying open), or create one if `udp_max_queries` is hit.
                 // Creation runs with the pool unborrowed so C callbacks fire cleanly.
                 let (pooled, retired) = {
                     let mut pool = self.shared.udp_pool.borrow_mut();
-                    pool.pick_or_none(s, self.udp_max_queries, stayopen)
+                    pool.pick_or_none(s, self.udp_max_queries, stayopen)?
                 };
                 drop(retired);
                 let checked_out = pooled.map(Ok).unwrap_or_else(|| -> io::Result<_> {
@@ -474,17 +474,17 @@ impl AsyncClient {
                     sk.get_ref().connect(s.udp_addr())?;
                     let c = UdpConn::new(sk, event_driven)?;
                     if current {
-                        self.shared.udp_pool.borrow_mut().insert(s, c.clone());
+                        self.shared.udp_pool.borrow_mut().insert(s, c.clone())?;
                     }
                     Ok(c)
                 });
-                checked_out.map(|c| {
-                    let conn = Conn::shared_udp(c, qid);
-                    if current {
+                checked_out.and_then(|c| -> io::Result<Conn> {
+                    let conn = Conn::shared_udp(c, qid)?;
+                    Ok(if current {
                         conn.with_udp_lease(self.shared.clone(), s, stayopen, self.udp_max_queries)
                     } else {
                         conn
-                    }
+                    })
                 })
             };
             match conn {

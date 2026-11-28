@@ -511,7 +511,7 @@ mod tests {
             let _ = find_opt(&buf);
             let _ = has_opt(&buf);
             let _ = cookie_option(&buf);
-            let _ = extended_rcode(&buf, 0);
+            let _ignored = extended_rcode(&buf, 0);
             let _ = strip_opt(&mut buf);
             set_cookie_option(&mut buf, Some(&[1, 2, 3]));
         }

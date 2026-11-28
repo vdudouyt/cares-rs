@@ -132,8 +132,8 @@ impl AsyncClient {
         // Evicted conns are queued and dropped by the ffi caller after the
         // channel state borrow ends (closing fires C callbacks, which may
         // re-enter the channel).
-        let tcp = self.shared.tcp_pool.borrow_mut().retain_servers(&servers);
-        let udp = self.shared.udp_pool.borrow_mut().retain_servers(&servers);
+        let tcp = self.shared.tcp_pool.borrow_mut().retain_servers(&servers)?;
+        let udp = self.shared.udp_pool.borrow_mut().retain_servers(&servers)?;
         {
             let mut pending = self.pending_drops.borrow_mut();
             pending.extend(tcp.into_iter().map(DroppedConn::Tcp))?;

@@ -144,15 +144,15 @@ impl Direction {
     }
 
     /// Move every set waker into `out`. Returns whether the direction just went idle.
-    fn take_wakers(&mut self, out: &mut Vec<Waker>) -> bool {
+    fn take_wakers(&mut self, out: &mut Vec<Waker>) -> Result<bool, crate::mem::NoMemory> {
         let was_waiting = self.has_waiters();
         for slot in self.wakers.iter_mut() {
             if let Some(w) = slot.take() {
-                let _ = out.push(w);
+                out.push(w)?;
             }
         }
         self.live = 0;
-        was_waiting
+        Ok(was_waiting)
     }
 }
 
@@ -236,7 +236,7 @@ impl Reactor {
             timers: RefCell::new(Timers::default()),
             next_timer: Cell::new(0),
             next_generation: Cell::new(0),
-            by_fd: RefCell::new(HashMap::new()),
+            by_fd: RefCell::new(crate::mem::hash_map()),
             tracking: Cell::new(false),
             dirty: RefCell::new(crate::mem::Vec::new_in(crate::mem::allocator())),
             removed: RefCell::new(crate::mem::Vec::new_in(crate::mem::allocator())),
@@ -269,9 +269,13 @@ impl Reactor {
         self.next_generation.set(generation);
         let key = sources.vacant_key();
         let source = Source { fd, key, generation };
+        if self.tracking.get() {
+            self.dirty.borrow_mut().reserve(1)?;
+            self.removed.borrow_mut().reserve(1)?;
+        }
         sources.insert(SourceState { id: source, dirty: Cell::new(false), state: RefCell::default() })?;
         let mut by_fd = self.by_fd.borrow_mut();
-        let keys = by_fd.entry(fd).or_insert_with(crate::mem::empty_vec);
+        let keys = by_fd.entry(fd)?.or_insert_with(crate::mem::empty_vec);
         if keys.push(key).is_err() {
             drop(by_fd);
             self.sources.borrow_mut().remove(key);
@@ -310,7 +314,8 @@ impl Reactor {
             }
         }
         if removed.is_some() && self.tracking.get() {
-            let _ = self.removed.borrow_mut().push((source.fd, source.generation));
+            let pushed = self.removed.borrow_mut().push((source.fd, source.generation));
+            debug_assert!(pushed.is_ok(), "change-log capacity is reserved on insert");
         }
         // Waker drops (and any socket they keep alive) run with no borrow live.
         drop(removed);
@@ -320,44 +325,54 @@ impl Reactor {
     /// first waiter or lost its last one).
     fn interest_changed(&self, source: &SourceState) {
         if self.tracking.get() && !source.dirty.replace(true) {
-            let _ = self.dirty.borrow_mut().push(source.id.key);
+            let pushed = self.dirty.borrow_mut().push(source.id.key);
+            debug_assert!(pushed.is_ok(), "change-log capacity is reserved on insert");
         }
     }
 
     /// Start logging interest changes for [`Reactor::take_interest_changes`];
     /// every source that already exists is reported by the first call.
-    pub fn enable_change_tracking(&self) {
+    pub fn enable_change_tracking(&self) -> Result<(), crate::mem::NoMemory> {
         self.tracking.set(true);
+        let count = self.sources.borrow().iter().count();
+        self.dirty.borrow_mut().reserve(count)?;
+        self.removed.borrow_mut().reserve(count)?;
         for source in self.sources.borrow().iter() {
             self.interest_changed(source);
         }
+        Ok(())
     }
 
     /// The sources whose interest may have changed since the last call, with
     /// their interest *now* (an off-then-on blip inside one turn reads as
     /// unchanged), plus the sources dropped since. O(changes), not O(sources).
-    pub fn take_interest_changes(&self) -> InterestChanges {
-        let removed = std::mem::replace(&mut *self.removed.borrow_mut(), crate::mem::empty_vec());
-        let keys = std::mem::replace(&mut *self.dirty.borrow_mut(), crate::mem::empty_vec());
+    pub fn take_interest_changes(&self) -> Result<InterestChanges, crate::mem::NoMemory> {
+        let removed = {
+            let mut removed = self.removed.borrow_mut();
+            let drained = removed.drain(..).map_err(|_| crate::mem::NoMemory)?;
+            crate::mem::collect_vec(drained)?
+        };
+        let keys = {
+            let mut dirty = self.dirty.borrow_mut();
+            let drained = dirty.drain(..).map_err(|_| crate::mem::NoMemory)?;
+            crate::mem::collect_vec(drained)?
+        };
         let sources = self.sources.borrow();
-        let mut updates = crate::mem::Vec::with_capacity_in(keys.len(), crate::mem::allocator())
-            .unwrap_or_else(|_| crate::mem::empty_vec());
+        let mut updates = crate::mem::Vec::with_capacity_in(keys.len(), crate::mem::allocator())?;
         for key in keys.into_iter() {
             let Some(source) = sources.get(key) else { continue };
             if !source.dirty.replace(false) {
                 continue; // already reported (a stale or duplicate key)
             }
             let state = source.state.borrow();
-            if updates.push(InterestUpdate {
+            updates.push(InterestUpdate {
                 fd: source.id.fd,
                 generation: source.id.generation,
                 read: state[READ].has_waiters(),
                 write: state[WRITE].has_waiters(),
-            }).is_err() {
-                break;
-            }
+            })?;
         }
-        InterestChanges { removed, updates }
+        Ok(InterestChanges { removed, updates })
     }
 
     /// Feed one turn of caller-reported fd readiness (async-io's `react`, minus
@@ -365,7 +380,7 @@ impl Reactor {
     /// this turn's tick and are woken. Timers are advanced separately with
     /// [`advance_timers`](Self::advance_timers). Wakers fire after every borrow
     /// is released.
-    pub fn set_ready_fds_with(&self, ready: impl Fn(i32, bool) -> bool) {
+    pub fn set_ready_fds_with(&self, ready: impl Fn(i32, bool) -> bool) -> Result<(), crate::mem::NoMemory> {
         let tick = self.ticker.get().wrapping_add(1);
         self.ticker.set(tick);
         let mut wake = Vec::new_in(crate::mem::allocator());
@@ -374,7 +389,7 @@ impl Reactor {
             for (dir, d) in state.iter_mut().enumerate() {
                 if d.has_waiters() && ready(source.id.fd, dir == WRITE) {
                     d.tick = tick;
-                    if d.take_wakers(&mut wake) {
+                    if d.take_wakers(&mut wake)? {
                         self.interest_changed(source);
                     }
                 }
@@ -383,12 +398,13 @@ impl Reactor {
         for w in wake {
             w.wake();
         }
+        Ok(())
     }
 
     /// [`set_ready_fds_with`](Self::set_ready_fds_with) for a host that already knows *which* fds are
     /// ready (the event thread): each `(fd, readable, writable)` finds its source
     /// through the fd index, so a turn costs O(ready fds), not O(sources).
-    pub fn set_ready_fds(&self, events: impl IntoIterator<Item = (i32, bool, bool)>) {
+    pub fn set_ready_fds(&self, events: impl IntoIterator<Item = (i32, bool, bool)>) -> Result<(), crate::mem::NoMemory> {
         let tick = self.ticker.get().wrapping_add(1);
         self.ticker.set(tick);
         let mut wake = Vec::new_in(crate::mem::allocator());
@@ -403,7 +419,7 @@ impl Reactor {
                         let Some(d) = state.get_mut(dir) else { continue };
                         if hit && d.has_waiters() {
                             d.tick = tick;
-                            if d.take_wakers(&mut wake) {
+                            if d.take_wakers(&mut wake)? {
                                 self.interest_changed(source);
                             }
                         }
@@ -414,6 +430,7 @@ impl Reactor {
         for w in wake {
             w.wake();
         }
+        Ok(())
     }
 
     /// Wake every timer whose deadline is at or before `now`, removing it from
@@ -428,19 +445,17 @@ impl Reactor {
     }
 
     /// Every `(fd, wants_write)` some live [`Ready`] is waiting on.
-    pub fn interests(&self) -> crate::mem::Vec<(i32, bool)> {
+    pub fn interests(&self) -> Result<crate::mem::Vec<(i32, bool)>, crate::mem::NoMemory> {
         let mut out = crate::mem::Vec::new_in(crate::mem::allocator());
         for source in self.sources.borrow().iter() {
             let state = source.state.borrow();
             for (dir, d) in state.iter().enumerate() {
                 if d.has_waiters() {
-                    if out.push((source.id.fd, dir == WRITE)).is_err() {
-                        return out;
-                    }
+                    out.push((source.id.fd, dir == WRITE))?;
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// The earliest registered timer deadline.
@@ -627,17 +642,17 @@ mod tests {
         let (count, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut rd, &w).is_pending());
-        assert_eq!(r.interests(), vec![(7, false)]);
+        assert_eq!(r.interests().unwrap(), vec![(7, false)]);
 
         // Write readiness does not complete a read waiter (C3).
-        r.set_ready_fds_with(|fd, wr| fd == 7 && wr);
+        r.set_ready_fds_with(|fd, wr| fd == 7 && wr).unwrap();
         assert_eq!(count.0.load(Ordering::SeqCst), 0);
         assert!(poll(&mut rd, &w).is_pending());
 
-        r.set_ready_fds_with(|fd, wr| fd == 7 && !wr);
+        r.set_ready_fds_with(|fd, wr| fd == 7 && !wr).unwrap();
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         assert!(poll(&mut rd, &w).is_ready());
-        assert!(r.interests().is_empty());
+        assert!(r.interests().unwrap().is_empty());
     }
 
     #[test]
@@ -647,7 +662,7 @@ mod tests {
         let (_c, w) = counter();
         let mut first = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut first, &w).is_pending());
-        r.set_ready_fds_with(|_, wr| !wr);
+        r.set_ready_fds_with(|_, wr| !wr).unwrap();
         // A waiter registered after this turn's event must not see it (C2).
         let mut late = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut late, &w).is_pending());
@@ -663,11 +678,11 @@ mod tests {
         let mut t = Box::pin(Timer::at(&r, Instant::now() + Duration::from_secs(60)));
         assert!(poll(&mut rd, &w).is_pending());
         assert!(poll(&mut t, &w).is_pending());
-        assert_eq!(r.interests(), vec![(9, true)]);
+        assert_eq!(r.interests().unwrap(), vec![(9, true)]);
         assert!(r.next_deadline().is_some());
         drop(rd);
         drop(t);
-        assert!(r.interests().is_empty());
+        assert!(r.interests().unwrap().is_empty());
         assert!(r.next_deadline().is_none());
     }
 
@@ -681,9 +696,9 @@ mod tests {
         let mut t = Box::pin(Timer::at(&r, when));
         assert!(poll(&mut t, &w).is_pending());
         let later = when + Duration::from_millis(5);
-        r.set_ready_fds_with(|_, _| false);
+        r.set_ready_fds_with(|_, _| false).unwrap();
         assert_eq!(count.0.load(Ordering::SeqCst), 0);
-        r.set_ready_fds_with(|_, _| false);
+        r.set_ready_fds_with(|_, _| false).unwrap();
         r.advance_timers(later);
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         assert!(r.next_deadline().is_none());
@@ -699,8 +714,8 @@ mod tests {
         let mut b = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut a, &wa).is_pending());
         assert!(poll(&mut b, &wb).is_pending());
-        assert_eq!(r.interests(), vec![(4, false)]);
-        r.set_ready_fds_with(|_, _| true);
+        assert_eq!(r.interests().unwrap(), vec![(4, false)]);
+        r.set_ready_fds_with(|_, _| true).unwrap();
         assert_eq!(ca.0.load(Ordering::SeqCst) + cb.0.load(Ordering::SeqCst), 2);
     }
 
@@ -712,7 +727,7 @@ mod tests {
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut rd, &w).is_pending());
         r.remove_io(&src);
-        assert!(r.interests().is_empty());
+        assert!(r.interests().unwrap().is_empty());
     }
 
     #[test]
@@ -726,15 +741,15 @@ mod tests {
         assert!(poll(&mut ra, &wa).is_pending());
         assert!(poll(&mut rb, &wb).is_pending());
 
-        r.set_ready_fds([(5, false, true)]); // write only: a read waiter stays
-        r.set_ready_fds([(99, true, true)]); // unknown fd
+        r.set_ready_fds([(5, false, true)]).unwrap(); // write only: a read waiter stays
+        r.set_ready_fds([(99, true, true)]).unwrap(); // unknown fd
         assert_eq!((ca.0.load(Ordering::SeqCst), cb.0.load(Ordering::SeqCst)), (0, 0));
 
-        r.set_ready_fds([(6, true, false)]);
+        r.set_ready_fds([(6, true, false)]).unwrap();
         assert_eq!((ca.0.load(Ordering::SeqCst), cb.0.load(Ordering::SeqCst)), (0, 1));
         assert!(poll(&mut rb, &wb).is_ready());
         assert!(poll(&mut ra, &wa).is_pending());
-        assert_eq!(r.interests(), vec![(5, false)]);
+        assert_eq!(r.interests().unwrap(), vec![(5, false)]);
     }
 
     #[test]
@@ -746,40 +761,40 @@ mod tests {
         assert!(poll(&mut rd, &w).is_pending());
         drop(rd);
         r.remove_io(&src);
-        let c = r.take_interest_changes();
+        let c = r.take_interest_changes().unwrap();
         assert!(c.updates.is_empty() && c.removed.is_empty(), "nothing may accumulate for hosts that never drain");
     }
 
     #[test]
     fn change_log_reports_current_interest_once() {
         let r = Reactor::new().unwrap();
-        r.enable_change_tracking();
+        r.enable_change_tracking().unwrap();
         let src = r.insert_io(8).unwrap();
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
         let mut wr = Box::pin(Ready::new(r.clone(), src, WRITE));
         assert!(poll(&mut rd, &w).is_pending());
         assert!(poll(&mut wr, &w).is_pending());
-        let c = r.take_interest_changes();
+        let c = r.take_interest_changes().unwrap();
         assert_eq!(c.updates, vec![InterestUpdate { fd: 8, generation: src.generation, read: true, write: true }]);
         assert!(c.removed.is_empty());
-        assert!(r.take_interest_changes().updates.is_empty(), "drained");
+        assert!(r.take_interest_changes().unwrap().updates.is_empty(), "drained");
 
         // Off and on again inside one turn: the same interest, reported once.
-        r.set_ready_fds([(8, true, false)]);
+        r.set_ready_fds([(8, true, false)]).unwrap();
         assert!(poll(&mut rd, &w).is_ready());
         let mut again = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut again, &w).is_pending());
-        let c = r.take_interest_changes();
+        let c = r.take_interest_changes().unwrap();
         assert_eq!(c.updates, vec![InterestUpdate { fd: 8, generation: src.generation, read: true, write: true }]);
 
         // Waiters gone: reported as no interest; dropping the source is a removal.
         drop(again);
         drop(wr);
-        let c = r.take_interest_changes();
+        let c = r.take_interest_changes().unwrap();
         assert_eq!(c.updates, vec![InterestUpdate { fd: 8, generation: src.generation, read: false, write: false }]);
         r.remove_io(&src);
-        let c = r.take_interest_changes();
+        let c = r.take_interest_changes().unwrap();
         assert_eq!(c.removed, vec![(8, src.generation)]);
         assert!(c.updates.is_empty());
     }
@@ -791,8 +806,8 @@ mod tests {
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut rd, &w).is_pending());
-        r.enable_change_tracking();
-        let c = r.take_interest_changes();
+        r.enable_change_tracking().unwrap();
+        let c = r.take_interest_changes().unwrap();
         assert_eq!(c.updates, vec![InterestUpdate { fd: 2, generation: src.generation, read: true, write: false }]);
     }
 
@@ -808,7 +823,7 @@ mod tests {
     #[test]
     fn stale_source_and_waiter_cannot_modify_reused_slot() {
         let r = Reactor::new().unwrap();
-        r.enable_change_tracking();
+        r.enable_change_tracking().unwrap();
         let first = r.insert_io(4).unwrap();
         let mut old_waiter = Box::pin(Ready::new(r.clone(), first, READ));
         let (_, waker) = counter();
@@ -819,17 +834,17 @@ mod tests {
         assert_eq!(first.key, second.key, "exercise slot reuse as well as fd reuse");
         let mut waiter = Box::pin(Ready::new(r.clone(), second, READ));
         assert!(poll(&mut waiter, &waker).is_pending());
-        r.take_interest_changes();
+        r.take_interest_changes().unwrap();
 
         r.remove_io(&first);
         drop(old_waiter);
         assert!(r.source_tick(first, READ).is_none());
-        assert_eq!(r.interests(), vec![(4, false)]);
-        let changes = r.take_interest_changes();
+        assert_eq!(r.interests().unwrap(), vec![(4, false)]);
+        let changes = r.take_interest_changes().unwrap();
         assert!(changes.removed.is_empty());
         assert!(changes.updates.is_empty());
 
-        r.set_ready_fds([(4, true, false)]);
+        r.set_ready_fds([(4, true, false)]).unwrap();
         assert!(poll(&mut waiter, &waker).is_ready());
     }
 
@@ -852,7 +867,7 @@ mod tests {
         let events: Vec<(i32, bool, bool)> = crate::mem::collect_vec((0..ready_fds).map(|fd| (fd, true, false))).unwrap();
 
         let started = Instant::now();
-        r.set_ready_fds_with(|fd, wr| !wr && events.iter().any(|e| e.0 == fd));
+        r.set_ready_fds_with(|fd, wr| !wr && events.iter().any(|e| e.0 == fd)).unwrap();
         let scanning = started.elapsed();
         drop(held);
 
@@ -865,7 +880,7 @@ mod tests {
             })).unwrap();
         let events: Vec<(i32, bool, bool)> = crate::mem::collect_vec((0..ready_fds).map(|fd| (100_000 + fd, true, false))).unwrap();
         let started = Instant::now();
-        r.set_ready_fds(events);
+        r.set_ready_fds(events).unwrap();
         let indexed = started.elapsed();
         drop(held);
         println!("{sources} sources, {ready_fds} ready: set_ready_fds_with {scanning:?}, set_ready_fds {indexed:?}");
@@ -907,7 +922,7 @@ mod tests {
                 match (u.read || u.write, shadow.get(&u.fd).copied()) {
                     (true, Some((_, _, g))) if g > u.generation => {} // a newer source owns the fd
                     (true, _) => {
-                        shadow.insert(u.fd, (u.read, u.write, u.generation));
+                        shadow.insert(u.fd, (u.read, u.write, u.generation)).unwrap();
                     }
                     (false, Some((_, _, g))) if g == u.generation => {
                         shadow.remove(&u.fd);
@@ -917,10 +932,10 @@ mod tests {
             }
         }
         fn truth(r: &Reactor, live: &[Live]) -> Shadow {
-            let mut out = Shadow::new();
-            for (fd, write) in r.interests().into_iter() {
+            let mut out = crate::mem::hash_map();
+            for (fd, write) in r.interests().unwrap().into_iter() {
                 let generation = live.iter().find(|l| l.src.fd == fd).map_or(0, |l| l.src.generation);
-                let e = out.entry(fd).or_insert((false, false, generation));
+                let e = out.entry(fd).unwrap().or_insert((false, false, generation));
                 if write {
                     e.1 = true;
                 } else {
@@ -937,12 +952,12 @@ mod tests {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let r = Reactor::new().unwrap();
             let mut live: Vec<Live> = Vec::new_in(crate::mem::allocator());
-            let mut shadow = Shadow::new();
+            let mut shadow = crate::mem::hash_map();
             let enable_at = rng.next(steps / 6);
 
             for step in 0..steps {
                 if step == enable_at {
-                    r.enable_change_tracking();
+                    r.enable_change_tracking().unwrap();
                 }
                 match rng.next(9) {
                     0 | 1 => {
@@ -987,7 +1002,7 @@ mod tests {
                     6 => {
                         let events: Vec<(i32, bool, bool)> =
                             crate::mem::collect_vec((0..1 + rng.next(3)).map(|_| (rng.next(6) as i32, rng.next(2) == 0, rng.next(2) == 0))).unwrap();
-                        r.set_ready_fds(events);
+                        r.set_ready_fds(events).unwrap();
                     }
                     7 if !live.is_empty() => {
                         let n = rng.next(live.len());
@@ -1000,7 +1015,7 @@ mod tests {
                     _ => {}
                 }
                 if rng.next(4) == 0 && r.tracking.get() {
-                    apply(&mut shadow, r.take_interest_changes());
+                    apply(&mut shadow, r.take_interest_changes().unwrap());
                     assert_eq!(shadow, truth(&r, &live), "seed {seed} step {step}: change log diverged from a full scan");
                 }
             }

@@ -287,7 +287,7 @@ pub struct ServerHealth {
 
 impl Default for ServerHealth {
     fn default() -> Self {
-        Self { order: crate::mem::empty_vec(), stats: HashMap::new() }
+        Self { order: crate::mem::empty_vec(), stats: crate::mem::hash_map() }
     }
 }
 
@@ -309,9 +309,9 @@ impl ServerHealth {
     /// Adopt a new server list: kept IDs keep their stats, new ones start
     /// healthy, removed ones are dropped.
     pub fn sync(&mut self, order: &[ServerId]) -> Result<(), crate::core::AresError> {
-        let mut stats = HashMap::with_capacity(order.len());
+        let mut stats = HashMap::with_capacity_in(order.len(), crate::mem::allocator())?;
         for &id in order {
-            stats.insert(id, self.stats.get(&id).copied().unwrap_or_default());
+            stats.insert(id, self.stats.get(&id).copied().unwrap_or_default())?;
         }
         self.order = crate::mem::collect_vec(order.iter().copied())?;
         self.stats = stats;

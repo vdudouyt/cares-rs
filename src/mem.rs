@@ -15,7 +15,7 @@ use fallible_collections2 as fc;
 mod containers;
 mod task;
 mod waker;
-pub(crate) use containers::{HashMap, HashSet};
+pub(crate) use containers::{hash_map, hash_set, HashMap, HashSet};
 pub(crate) use task::Task;
 pub(crate) use waker::ReadyFlag;
 
@@ -30,17 +30,6 @@ pub(crate) fn allocator() -> fc::Alloc {
 }
 
 fn alloc() -> fc::Alloc { allocator() }
-
-#[cold]
-#[track_caller]
-fn oom() -> ! {
-    std::process::abort()
-}
-
-#[track_caller]
-fn reserve<T>(r: Result<T, fc::ReserveError>) -> T {
-    r.unwrap_or_else(|_| oom())
-}
 
 pub(crate) fn init(malloc: Option<Malloc>, free: Option<Free>, realloc: Option<Realloc>) {
     let mut state = crate::CARES_ALLOCATOR

@@ -12,9 +12,14 @@ use crate::core::async_client::ChannelShared;
 const RANDOM_TRIES: usize = 64;
 
 /// The channel's in-flight transaction ids.
-#[derive(Default)]
 pub(crate) struct QidRegistry {
     in_flight: HashSet<u16>,
+}
+
+impl Default for QidRegistry {
+    fn default() -> Self {
+        Self { in_flight: crate::mem::hash_set() }
+    }
 }
 
 impl QidRegistry {
@@ -44,12 +49,13 @@ pub(crate) struct QidLease {
 }
 
 impl QidLease {
-    /// Reserve a fresh id; `None` if every id is in flight.
-    pub(crate) fn reserve(shared: &Rc<ChannelShared>) -> Option<Self> {
+    /// Reserve a fresh id; an error when every id is in flight or the set
+    /// cannot grow.
+    pub(crate) fn reserve(shared: &Rc<ChannelShared>) -> Result<Self, crate::mem::NoMemory> {
         let mut reg = shared.qids.borrow_mut();
-        let id = reg.pick(shared)?;
-        reg.in_flight.insert(id);
-        Some(QidLease { id, shared: shared.clone() })
+        let id = reg.pick(shared).ok_or(crate::mem::NoMemory)?;
+        reg.in_flight.insert(id)?;
+        Ok(QidLease { id, shared: shared.clone() })
     }
 
     pub(crate) fn id(&self) -> u16 {
@@ -101,7 +107,7 @@ mod tests {
     fn exhaustion_returns_none_and_a_release_makes_room() {
         let sh = ChannelShared::new().unwrap();
         sh.qids.borrow_mut().in_flight.extend(0..=u16::MAX).unwrap();
-        assert!(QidLease::reserve(&sh).is_none());
+        assert!(QidLease::reserve(&sh).is_err());
         sh.qids.borrow_mut().in_flight.remove(&4242);
         let lease = QidLease::reserve(&sh).unwrap();
         assert_eq!(lease.id(), 4242, "the scan finds the only free id");

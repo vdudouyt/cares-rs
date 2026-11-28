@@ -213,14 +213,14 @@ mod tests {
         let mut rd = Box::pin(a.readable());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(rd.as_mut().poll(&mut cx).is_pending());
-        r.set_ready_fds_with(|fd, w| fd == 11 && !w);
+        r.set_ready_fds_with(|fd, w| fd == 11 && !w).unwrap();
         assert!(a.readable_this_turn());
 
         let _ = a.read_datagram();
         assert_eq!(counting.reads.get(), 1);
         assert!(!a.readable_this_turn(), "a read consumes the report");
 
-        r.set_ready_fds_with(|_, _| false);
+        r.set_ready_fds_with(|_, _| false).unwrap();
         drop(rd);
         assert!(!a.readable_this_turn(), "readiness lasts one turn (C2)");
     }
@@ -232,10 +232,10 @@ mod tests {
         let mut rd = Box::pin(a.writable());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(rd.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(r.interests().as_slice(), &[(11, true)]);
+        assert_eq!(r.interests().unwrap().as_slice(), &[(11, true)]);
         drop(rd);
         drop(a);
-        assert!(r.interests().is_empty());
+        assert!(r.interests().unwrap().is_empty());
     }
 
 }

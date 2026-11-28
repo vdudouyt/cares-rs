@@ -61,9 +61,14 @@ impl AsyncClient {
 
 /// The EDNS query plugin: per-server DNS cookie state for the channel, and the
 /// BADCOOKIE / FORMERR re-send decisions.
-#[derive(Default)]
 pub(crate) struct EdnsPlugin {
     cookies: RefCell<HashMap<ServerId, ServerCookie>>,
+}
+
+impl Default for EdnsPlugin {
+    fn default() -> Self {
+        Self { cookies: RefCell::new(crate::mem::hash_map()) }
+    }
 }
 
 impl EdnsPlugin {
@@ -71,14 +76,32 @@ impl EdnsPlugin {
         EdnsPlugin::default()
     }
 
-    /// Pass `server`'s cookie state to `f`; `None` once the server has left the
-    /// list (a lookup from before a server-list change).
-    fn with_cookie<R>(&self, cx: &Ctx, f: impl FnOnce(&mut ServerCookie) -> R) -> Option<R> {
+    /// Pass `server`'s cookie state to `f`, creating it if needed; `None` once
+    /// the server has left the list (a lookup from before a server-list change).
+    fn with_cookie<R>(
+        &self,
+        cx: &Ctx,
+        f: impl FnOnce(&mut ServerCookie) -> R,
+    ) -> Result<Option<R>, fallible_collections2::ReserveError> {
+        if !cx.client.shared.health.borrow().contains(cx.server) {
+            return Ok(None);
+        }
+        let mut cookies = self.cookies.borrow_mut();
+        Ok(Some(f(cookies.entry(cx.server)?.or_default())))
+    }
+
+    /// Like [`with_cookie`](Self::with_cookie), but for read paths that cannot
+    /// propagate allocation failure: a missing entry is served from a temporary
+    /// default rather than inserted.
+    fn with_existing_cookie<R>(&self, cx: &Ctx, f: impl FnOnce(&mut ServerCookie) -> R) -> Option<R> {
         if !cx.client.shared.health.borrow().contains(cx.server) {
             return None;
         }
         let mut cookies = self.cookies.borrow_mut();
-        Some(f(cookies.entry(cx.server).or_default()))
+        match cookies.get_mut(&cx.server) {
+            Some(cookie) => Some(f(cookie)),
+            None => Some(f(&mut ServerCookie::default())),
+        }
     }
 }
 
@@ -99,7 +122,7 @@ impl Plugin for EdnsPlugin {
         let cookie = if cx.use_tcp {
             None
         } else {
-            self.with_cookie(cx, |c| c.cookie_for_query(&mut *rng)).flatten()
+            self.with_cookie(cx, |c| c.cookie_for_query(&mut *rng)).map_err(|_| crate::ffi::error::ARES_ENOMEM)?.flatten()
         };
         set_cookie(packet, cookie.as_deref())
     }
@@ -114,7 +137,7 @@ impl Plugin for EdnsPlugin {
             wire::cookie_option(sent).and_then(|c| c.get(..8)).and_then(|c| c.try_into().ok())
         };
         let rcode = wire::extended_rcode(reply, summarize(reply, 0).rcode);
-        let verdict = self.with_cookie(cx, |cookie| cookie.validate_response(reply, sent_client.as_ref(), rcode));
+        let verdict = self.with_existing_cookie(cx, |cookie| cookie.validate_response(reply, sent_client.as_ref(), rcode));
         match verdict.unwrap_or(CookieVerdict::Accept) {
             CookieVerdict::Accept => ReceiveVerdict::Accept,
             CookieVerdict::Drop => ReceiveVerdict::Drop,

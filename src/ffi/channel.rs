@@ -192,19 +192,19 @@ impl ChannelData {
         read_fds: &mut libc::fd_set,
         write_fds: &mut libc::fd_set,
         skip_timeouts: bool,
-    ) {
+    ) -> Result<(), crate::mem::NoMemory> {
         let rf: &libc::fd_set = &*read_fds;
         let wf: &libc::fd_set = &*write_fds;
         self.turn(skip_timeouts, |fd, writable| {
             let set = if writable { wf } else { rf };
             unsafe { libc::FD_ISSET(fd, set as *const libc::fd_set as *mut libc::fd_set) }
-        });
+        })
     }
 
     /// One `ares_process*` turn: hand the caller's readiness to the reactor
     /// (waking io waiters and, unless skipped, due timers), then run every woken task.
-    fn turn(&self, skip_timeouts: bool, ready: impl Fn(i32, bool) -> bool) {
-        self.rt.process((!skip_timeouts).then(Instant::now), ready);
+    fn turn(&self, skip_timeouts: bool, ready: impl Fn(i32, bool) -> bool) -> Result<(), crate::mem::NoMemory> {
+        self.rt.process((!skip_timeouts).then(Instant::now), ready)
     }
 
     pub(crate) fn abort_all(&self, status: c_int) {
@@ -224,19 +224,21 @@ impl ChannelData {
         drop(drops);
     }
 
-    pub(crate) fn all_poll_fds(&self) -> Vec<(i32, bool)> {
-        crate::mem::collect_vec(self.rt.interests().into_iter()).unwrap_or_else(|_| crate::mem::empty_vec())
+    pub(crate) fn all_poll_fds(&self) -> Result<Vec<(i32, bool)>, crate::mem::NoMemory> {
+        crate::mem::collect_vec(self.rt.interests()?.into_iter()).map_err(|_| crate::mem::NoMemory)
     }
 
     /// Called as the event thread starts: turn on the reactor's change log (the
     /// thread's source of interest updates) and return the requested `evsys`.
-    pub(crate) fn begin_event_mode(&self) -> libc::c_int {
-        self.rt.enable_change_tracking();
-        self.evsys.get()
+    pub(crate) fn begin_event_mode(&self) -> Result<libc::c_int, crate::mem::NoMemory> {
+        self.rt.enable_change_tracking()?;
+        Ok(self.evsys.get())
     }
 
     /// Interest changes since the last call — O(changes), unlike `all_poll_fds`.
-    pub(crate) fn take_interest_changes(&self) -> crate::async_runtime::InterestChanges {
+    pub(crate) fn take_interest_changes(
+        &self,
+    ) -> Result<crate::async_runtime::InterestChanges, crate::mem::NoMemory> {
         self.rt.take_interest_changes()
     }
 
@@ -259,8 +261,8 @@ impl ChannelData {
         read_fds: &mut libc::fd_set,
         write_fds: &mut libc::fd_set,
         skip_timeouts: bool,
-    ) {
-        self.drive_fd_futures(read_fds, write_fds, skip_timeouts);
+    ) -> Result<(), crate::mem::NoMemory> {
+        self.drive_fd_futures(read_fds, write_fds, skip_timeouts)
     }
 
     /// Drive explicit fd/event pairs without an `fd_set` (upstream
@@ -270,20 +272,23 @@ impl ChannelData {
         &self,
         events: &[crate::ffi::ares_socket::ares_fd_events_t],
         skip_timeouts: bool,
-    ) {
+    ) -> Result<(), crate::mem::NoMemory> {
         use crate::ffi::ares_socket::{ARES_FD_EVENT_READ, ARES_FD_EVENT_WRITE};
         self.turn(skip_timeouts, |fd, writable| {
             let bit = if writable { ARES_FD_EVENT_WRITE } else { ARES_FD_EVENT_READ };
             events.iter().any(|ev| ev.fd == fd && ev.events & bit != 0)
-        });
+        })
     }
 
     /// The event thread's turn: the backend already says *which* fds are ready,
     /// so each finds its waiters through the reactor's fd index (O(ready fds)).
-    pub(crate) fn process_fd_events(&self, events: &[crate::ffi::ares_socket::ares_fd_events_t]) {
+    pub(crate) fn process_fd_events(
+        &self,
+        events: &[crate::ffi::ares_socket::ares_fd_events_t],
+    ) -> Result<(), crate::mem::NoMemory> {
         use crate::ffi::ares_socket::{ARES_FD_EVENT_READ, ARES_FD_EVENT_WRITE};
         let ready = events.iter().map(|ev| (ev.fd, ev.events & ARES_FD_EVENT_READ != 0, ev.events & ARES_FD_EVENT_WRITE != 0));
-        self.rt.process_events(Instant::now(), ready);
+        self.rt.process_events(Instant::now(), ready)
     }
 
     /// Fire the server-state callback if installed; a stale index is skipped.
@@ -477,7 +482,7 @@ pub unsafe extern "C" fn ares_fds(channel: *const ChannelData, read_fds: &mut li
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return 0; };
     // The caller owns initialization (FD_ZERO); descriptors already set in the
     // caller's sets must remain set (ares_fds.3).
-    let fds = channeldata.all_poll_fds();
+    let Ok(fds) = channeldata.all_poll_fds() else { return 0 };
     for (fd, wants_write) in &fds {
         unsafe { if *wants_write { libc::FD_SET(*fd, write_fds) } else { libc::FD_SET(*fd, read_fds) } };
     }
@@ -676,7 +681,7 @@ pub unsafe extern "C" fn ares_getsock(channel: *const ChannelData, socks: *mut a
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return 0; };
     let n = min(ARES_GETSOCK_MAXNUM, numsocks as usize);
 
-    let fds = channeldata.all_poll_fds();
+    let Ok(fds) = channeldata.all_poll_fds() else { return 0 };
     for i in 0..n {
         let fd = fds.get(i).map(|(fd, _)| *fd).unwrap_or(ARES_SOCKET_BAD);
         unsafe { std::ptr::write(socks.add(i), fd) };
@@ -727,8 +732,7 @@ fn set_local_ip6_state(channeldata: &ChannelData, bytes: &[u8]) {
 
 fn set_local_dev_state(channeldata: &ChannelData, name: &str) {
     // Upstream's local_dev_name buffer is 32 bytes including the NUL.
-    let dev = crate::mem::collect_string(name.chars().take(31))
-        .unwrap_or_else(|_| crate::mem::String::new_in(crate::mem::allocator()));
+    let Ok(dev) = crate::mem::collect_string(name.chars().take(31)) else { return };
     let old = std::mem::replace(&mut channeldata.state.borrow_mut().local_dev, dev);
     if channeldata.refresh_socket_config().is_err() { channeldata.state.borrow_mut().local_dev = old; }
 }

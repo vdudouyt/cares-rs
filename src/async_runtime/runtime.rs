@@ -157,34 +157,36 @@ impl<E: 'static> Runtime<E> {
     /// One host-loop turn: publish fd readiness, wake due timers, and execute
     /// scheduled tasks. `ready(fd, writable)` queries the host's readiness sets.
     /// Pass `None` for `now` to skip non-fd timers for this turn.
-    pub fn process(&self, now: impl Into<Option<Instant>>, ready: impl Fn(i32, bool) -> bool) {
-        let Some(state) = self.task_state() else { return };
+    pub fn process(&self, now: impl Into<Option<Instant>>, ready: impl Fn(i32, bool) -> bool) -> Result<(), crate::mem::NoMemory> {
+        let Some(state) = self.task_state() else { return Ok(()) };
         if state.closed.get() {
-            return;
+            return Ok(());
         }
-        self.reactor.set_ready_fds_with(ready);
+        self.reactor.set_ready_fds_with(ready)?;
         if let Some(now) = now.into() {
             self.reactor.advance_timers(now);
         }
         self.run_ready();
+        Ok(())
     }
 
     /// Like [`process`](Self::process), using an indexed list of
     /// `(fd, readable, writable)` events instead of scanning all sources.
-    pub fn process_events(&self, now: impl Into<Option<Instant>>, events: impl IntoIterator<Item = (i32, bool, bool)>) {
-        let Some(state) = self.task_state() else { return };
+    pub fn process_events(&self, now: impl Into<Option<Instant>>, events: impl IntoIterator<Item = (i32, bool, bool)>) -> Result<(), crate::mem::NoMemory> {
+        let Some(state) = self.task_state() else { return Ok(()) };
         if state.closed.get() {
-            return;
+            return Ok(());
         }
-        self.reactor.set_ready_fds(events);
+        self.reactor.set_ready_fds(events)?;
         if let Some(now) = now.into() {
             self.reactor.advance_timers(now);
         }
         self.run_ready();
+        Ok(())
     }
 
     /// Every `(fd, wants_write)` that a live socket future is waiting on.
-    pub fn interests(&self) -> crate::mem::Vec<(i32, bool)> {
+    pub fn interests(&self) -> Result<crate::mem::Vec<(i32, bool)>, crate::mem::NoMemory> {
         self.reactor.interests()
     }
 
@@ -228,12 +230,12 @@ impl<E: 'static> Runtime<E> {
     }
 
     /// Enable incremental interest reporting for a persistent host poller.
-    pub fn enable_change_tracking(&self) {
-        self.reactor.enable_change_tracking();
+    pub fn enable_change_tracking(&self) -> Result<(), crate::mem::NoMemory> {
+        self.reactor.enable_change_tracking()
     }
 
     /// Drain changes to socket interests since the previous call.
-    pub fn take_interest_changes(&self) -> InterestChanges {
+    pub fn take_interest_changes(&self) -> Result<InterestChanges, crate::mem::NoMemory> {
         self.reactor.take_interest_changes()
     }
 
@@ -312,7 +314,7 @@ mod tests {
         assert_eq!(result.get(), None, "spawn must not poll inline");
         assert_eq!(rt.active_count(), 1);
         assert_eq!(rt.timeout(Instant::now()), Some(Duration::ZERO));
-        rt.process(Instant::now(), |_, _| false);
+        rt.process(Instant::now(), |_, _| false).unwrap();
         assert_eq!(result.get(), Some(Ok(42)));
         assert_eq!(rt.active_count(), 0);
         assert_eq!(rt.timeout(Instant::now()), None);
@@ -388,7 +390,7 @@ mod tests {
                 }
                 cx.waker().wake_by_ref();
                 cx.waker().wake_by_ref();
-                rt.process(Instant::now(), |_, _| false);
+                rt.process(Instant::now(), |_, _| false).unwrap();
                 Poll::Pending
             }),
             |result| assert_eq!(result, Ok(())),
@@ -440,7 +442,7 @@ mod tests {
 
         rt.run_ready();
         rt.shutdown(|| panic!("repeated shutdown"));
-        rt.process(Instant::now(), |_, _| panic!("closed runtime dispatched I/O"));
+        rt.process(Instant::now(), |_, _| panic!("closed runtime dispatched I/O")).unwrap();
         assert_eq!(callbacks.get(), 2);
         assert_eq!(rt.active_count(), 0);
         assert_eq!(rt.timeout(Instant::now()), None);
@@ -523,17 +525,17 @@ mod tests {
                 buf[0]
             }, move |value| result.set(Some(value))).unwrap();
             rt.run_ready();
-            assert_eq!(rt.interests(), vec![(11, false)]);
+            assert_eq!(rt.interests().unwrap(), vec![(11, false)]);
             assert_eq!(rt.timeout(now), Some(Duration::from_secs(60)));
             assert_eq!(received.get(), None);
 
             if indexed {
-                rt.process_events(now, [(11, true, false)]);
+                rt.process_events(now, [(11, true, false)]).unwrap();
             } else {
-                rt.process(now, |fd, writable| fd == 11 && !writable);
+                rt.process(now, |fd, writable| fd == 11 && !writable).unwrap();
             }
             assert_eq!(received.get(), Some(Ok(42)));
-            assert!(rt.interests().is_empty());
+            assert!(rt.interests().unwrap().is_empty());
             assert!(socket.upgrade().is_none());
             assert_eq!(rt.active_count(), 1);
             assert_eq!(rt.timeout(now), Some(Duration::from_secs(60)));
@@ -555,7 +557,7 @@ mod tests {
             assert!(matches!(value, Ok(Ok(()))));
             result.set(true);
         }).unwrap();
-        rt.process(now, |_, _| false);
+        rt.process(now, |_, _| false).unwrap();
         assert!(completed.get());
         assert_eq!(rt.active_count(), 0);
         assert_eq!(rt.timeout(now), None);
@@ -611,20 +613,20 @@ mod tests {
         let results = crate::mem::rc(RefCell::new(Vec::new_in(crate::mem::allocator()))).unwrap();
         let delivered = results.clone();
         rt.spawn(pending::<()>(), move |result| {
-            let _ = delivered.borrow_mut().push((0, result));
+            delivered.borrow_mut().push((0, result)).unwrap();
             handle.cancel_all(|| 2);
             // Reuse all the slots from the outer cancellation snapshot.
             for id in 3..6 {
                 let delivered = delivered.clone();
                 handle.spawn(pending::<()>(), move |result| {
-                    let _ = delivered.borrow_mut().push((id, result));
+                    delivered.borrow_mut().push((id, result)).unwrap();
                 }).unwrap();
             }
         }).unwrap();
         for id in 1..3 {
             let delivered = results.clone();
             rt.spawn(pending::<()>(), move |result| {
-                let _ = delivered.borrow_mut().push((id, result));
+                delivered.borrow_mut().push((id, result)).unwrap();
             }).unwrap();
         }
         rt.cancel_all(|| 1);
@@ -669,15 +671,15 @@ mod tests {
             }), |_| {}).unwrap();
             rt.run_ready();
             if indexed {
-                rt.process_events(None, []);
+                rt.process_events(None, []).unwrap();
             } else {
-                rt.process(None, |_, _| false);
+                rt.process(None, |_, _| false).unwrap();
             }
             assert_eq!(polls.get(), 1, "skipped timers must not wake tasks");
             if indexed {
-                rt.process_events(when, []);
+                rt.process_events(when, []).unwrap();
             } else {
-                rt.process(when, |_, _| false);
+                rt.process(when, |_, _| false).unwrap();
             }
             assert_eq!(polls.get(), 2, "normal turns must wake due timers");
         }

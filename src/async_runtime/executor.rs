@@ -77,7 +77,7 @@ impl<E: 'static> Executor<E> {
         let slot = Some(Slot { task: Some(task), cancel: None, cancel_selected: false, gen: inner.next_gen, flag });
         match inner.slots.get_mut(id) {
             Some(s) => *s = slot,
-            None => { let _ = inner.slots.push(slot); } // Reserved above.
+            None => { debug_assert!(inner.slots.push(slot).is_ok(), "capacity was reserved"); } // Reserved above.
         }
         Ok(id)
     }

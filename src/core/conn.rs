@@ -40,16 +40,16 @@ enum Wire {
 impl Conn {
     /// A query's handle on a shared stream conn: opens the inbox slot for its
     /// (channel-unique) `qid` and releases it on drop.
-    pub fn shared(conn: Rc<RefCell<TcpConn>>, qid: u16) -> Self {
-        conn.borrow_mut().register_query(qid);
-        Conn { wire: Wire::Shared(conn, qid), udp_lease: None }
+    pub fn shared(conn: Rc<RefCell<TcpConn>>, qid: u16) -> Result<Self, crate::mem::NoMemory> {
+        conn.borrow_mut().register_query(qid)?;
+        Ok(Conn { wire: Wire::Shared(conn, qid), udp_lease: None })
     }
 
     /// A query's handle on a shared datagram conn: opens the inbox slot for its
     /// (channel-unique) `qid` and releases it on drop.
-    pub fn shared_udp(conn: Rc<RefCell<UdpConn>>, qid: u16) -> Self {
-        conn.borrow_mut().register_query(qid);
-        Conn { wire: Wire::SharedUdp(conn, qid), udp_lease: None }
+    pub fn shared_udp(conn: Rc<RefCell<UdpConn>>, qid: u16) -> Result<Self, crate::mem::NoMemory> {
+        conn.borrow_mut().register_query(qid)?;
+        Ok(Conn { wire: Wire::SharedUdp(conn, qid), udp_lease: None })
     }
 
     /// Attach the pool lease for a shared-UDP checkout so the conn can retire
@@ -209,7 +209,7 @@ impl Drop for Conn {
         let retired = match (&self.wire, &self.udp_lease) {
             (Wire::Shared(c, tag), _) => {
                 c.borrow_mut().release(*tag);
-                crate::mem::Vec::new_in(crate::mem::allocator())
+                None
             }
             (Wire::SharedUdp(c, tag), Some(lease)) => {
                 c.borrow_mut().release(*tag);
@@ -223,7 +223,7 @@ impl Drop for Conn {
             }
             (Wire::SharedUdp(c, tag), None) => {
                 c.borrow_mut().release(*tag);
-                crate::mem::Vec::new_in(crate::mem::allocator())
+                None
             }
         };
         // Drop retired handles after the pool borrow ends so socket close
@@ -291,7 +291,7 @@ mod tests {
             let rt = Runtime::new().unwrap();
             let sock: Rc<dyn Socket> = crate::mem::rc_socket(AlwaysReadable { fd: 42 }).unwrap();
             // Tag 0xABAB: the datagram AlwaysReadable yields routes to us.
-            let mut conn = Conn::shared_udp(UdpConn::new(rt.register_socket(sock).unwrap(), false).unwrap(), 0xABAB);
+            let mut conn = Conn::shared_udp(UdpConn::new(rt.register_socket(sock).unwrap(), false).unwrap(), 0xABAB).unwrap();
             let mut cx = Context::from_waker(Waker::noop());
             // Register the read arm, report the fd readable, then let the
             // deadline pass: on the next poll both arms are ready.
@@ -302,7 +302,7 @@ mod tests {
                 window *= 4;
                 continue;
             }
-            rt.process(None, |fd, w| fd == 42 && !w);
+            rt.process(None, |fd, w| fd == 42 && !w).unwrap();
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(r) => assert!(

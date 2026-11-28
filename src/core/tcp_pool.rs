@@ -68,13 +68,14 @@ impl TcpConn {
     /// A fresh shared connection over `sock`, already created and connected by
     /// the caller outside any pool borrow so socket callbacks fire with no cell held.
     pub(crate) fn new(sock: Rc<AsyncSocket>) -> Result<Rc<RefCell<Self>>, crate::mem::NoMemory> {
-        crate::mem::rc(RefCell::new(TcpConn { sock, rbuf: Vec::new_in(crate::mem::allocator()), inbox: HashMap::new() }))
+        crate::mem::rc(RefCell::new(TcpConn { sock, rbuf: Vec::new_in(crate::mem::allocator()), inbox: crate::mem::hash_map() }))
     }
 
     /// Open an inbox slot for a query's id. Ids are unique channel-wide
     /// (`core::qid`), so the slot is never already taken.
-    pub(crate) fn register_query(&mut self, qid: u16) {
-        self.inbox.insert(qid, InboxSlot { reply: None, waker: None });
+    pub(crate) fn register_query(&mut self, qid: u16) -> Result<(), crate::mem::NoMemory> {
+        self.inbox.insert(qid, InboxSlot { reply: None, waker: None })?;
+        Ok(())
     }
 
     /// Remember the task waiting on `tag`, to be woken when a sibling routes its reply.
@@ -164,22 +165,31 @@ pub(crate) struct TcpPool {
 
 impl TcpPool {
     pub fn new() -> Self {
-        TcpPool { conns: HashMap::new() }
+        TcpPool { conns: crate::mem::hash_map() }
     }
 
     #[must_use = "drop the evicted conns after releasing the pool borrow"]
-    pub fn clear(&mut self) -> Vec<Rc<RefCell<TcpConn>>> {
-        crate::mem::collect_vec(self.conns.drain().map(|(_, conn)| conn)).unwrap_or_else(|_| crate::mem::empty_vec())
+    pub fn clear(&mut self) -> Result<Vec<Rc<RefCell<TcpConn>>>, crate::mem::NoMemory> {
+        let mut out = Vec::with_capacity_in(self.conns.len(), crate::mem::allocator())?;
+        for (_, conn) in self.conns.drain() {
+            debug_assert!(out.push(conn).is_ok(), "capacity reserved for every conn");
+        }
+        Ok(out)
     }
 
     /// Evict the conns of servers no longer in `keep` (a server-list change).
     #[must_use = "drop the evicted conns after releasing the pool borrow"]
-    pub fn retain_servers(&mut self, keep: &[ServerId]) -> Vec<Rc<RefCell<TcpConn>>> {
+    pub fn retain_servers(&mut self, keep: &[ServerId]) -> Result<Vec<Rc<RefCell<TcpConn>>>, crate::mem::NoMemory> {
         let gone: Vec<ServerId> = crate::mem::collect_vec(
             self.conns.keys().filter(|id| !keep.contains(id)).copied(),
-        ).unwrap_or_else(|_| crate::mem::empty_vec());
-        crate::mem::collect_vec(gone.into_iter().filter_map(|id| self.conns.remove(&id)))
-            .unwrap_or_else(|_| crate::mem::empty_vec())
+        )?;
+        let mut out = Vec::with_capacity_in(gone.len(), crate::mem::allocator())?;
+        for id in gone {
+            if let Some(conn) = self.conns.remove(&id) {
+                debug_assert!(out.push(conn).is_ok(), "capacity reserved for every evicted conn");
+            }
+        }
+        Ok(out)
     }
 
     #[must_use = "drop the evicted conn after releasing the pool borrow"]
@@ -195,8 +205,9 @@ impl TcpPool {
 
     /// Returns the conn previously pooled for `key`, if any.
     #[must_use = "drop the replaced conn after releasing the pool borrow"]
-    pub fn insert(&mut self, key: ServerId, conn: Rc<RefCell<TcpConn>>) -> Option<Rc<RefCell<TcpConn>>> {
-        self.conns.insert(key, conn)
+    pub fn insert(&mut self, key: ServerId, conn: Rc<RefCell<TcpConn>>) -> Result<Option<Rc<RefCell<TcpConn>>>, crate::mem::NoMemory> {
+        self.conns.reserve(1)?;
+        Ok(self.conns.insert(key, conn)?)
     }
 }
 
@@ -248,9 +259,9 @@ mod tests {
     /// `release` frees only its own query's slot.
     #[test]
     fn release_frees_only_its_slot() {
-        let mut tc = TcpConn { sock: Runtime::new().unwrap().register_socket(crate::mem::rc_socket(DummySock).unwrap()).unwrap(), rbuf: Vec::new_in(crate::mem::allocator()), inbox: HashMap::new() };
-        tc.register_query(7);
-        tc.register_query(9);
+        let mut tc = TcpConn { sock: Runtime::new().unwrap().register_socket(crate::mem::rc_socket(DummySock).unwrap()).unwrap(), rbuf: Vec::new_in(crate::mem::allocator()), inbox: crate::mem::hash_map() };
+        tc.register_query(7).unwrap();
+        tc.register_query(9).unwrap();
         assert!(tc.has_waiter(7) && tc.has_waiter(9));
 
         tc.release(7);

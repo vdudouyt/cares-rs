@@ -16,7 +16,7 @@ pub struct Services {
 impl Default for Services {
     fn default() -> Self {
         Self::from_path("/etc/services").unwrap_or_else(|_| Services {
-            entries: HashMap::new(),
+            entries: crate::mem::hash_map(),
         })
     }
 }
@@ -30,7 +30,7 @@ impl Services {
             })?;
         let content = std::str::from_utf8(&bytes)
             .map_err(|_| std::io::ErrorKind::InvalidData)?;
-        let mut entries = HashMap::new();
+        let mut entries = crate::mem::hash_map();
 
         for line in content.lines() {
             let line = line.trim();
@@ -78,7 +78,7 @@ impl Services {
                 continue;
             };
 
-            entries.insert((port, protocol), crate::mem::string_from(service_name).map_err(|_| crate::mem::NoMemory)?);
+            entries.insert((port, protocol), crate::mem::string_from(service_name).map_err(|_| crate::mem::NoMemory)?).map_err(|_| crate::mem::NoMemory)?;
         }
 
         Ok(Services { entries })

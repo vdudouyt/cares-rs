@@ -45,10 +45,15 @@ impl CacheKey {
 }
 
 /// TTL-bounded reply cache. `max_ttl == 0` disables it.
-#[derive(Default)]
 pub struct QueryCache {
     map: HashMap<CacheKey, (ByteBuf, Instant)>,
     max_ttl: u32,
+}
+
+impl Default for QueryCache {
+    fn default() -> Self {
+        Self { map: crate::mem::hash_map(), max_ttl: 0 }
+    }
 }
 
 impl QueryCache {
@@ -97,7 +102,7 @@ impl QueryCache {
                 self.map.insert(
                     template.with_name(&name)?,
                     (Vec::from_slice_in(buf, crate::mem::allocator())?, expires),
-                );
+                )?;
             }
         }
         Ok(())

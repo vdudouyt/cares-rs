@@ -40,7 +40,10 @@ pub(crate) fn start(channel: *mut ChannelData) -> bool {
     let lock: &'static ReentrantMutex = unsafe { &(*channel).lock };
     let raw = channel as usize;
     // SAFETY: as above; done before the thread exists, so nothing races it.
-    let evsys = unsafe { (*channel).begin_event_mode() };
+    let evsys = match unsafe { (*channel).begin_event_mode() } {
+        Ok(evsys) => evsys,
+        Err(_) => return false,
+    };
     let Ok(join) = fallible_collections2::thread::spawn(
         move || event_thread_main(raw, evsys, lock, reader),
         crate::mem::allocator(),
@@ -81,7 +84,13 @@ fn event_thread_main(channel: usize, evsys: c_int, lock: &'static ReentrantMutex
             // SAFETY: the channel is alive for the lifetime of this thread and
             // the lock excludes every other access while we read it.
             let data = unsafe { &*(channel as *const ChannelData) };
-            backend.apply(data.take_interest_changes());
+            let changes = match data.take_interest_changes() {
+                Ok(changes) => changes,
+                Err(_) => break,
+            };
+            if backend.apply(changes).is_err() {
+                break;
+            }
             data.next_timeout_ms()
         };
 
@@ -91,7 +100,10 @@ fn event_thread_main(channel: usize, evsys: c_int, lock: &'static ReentrantMutex
         };
         // A timeout/error just means no fd is ready; timeouts are still
         // processed below, so no extra sleep is needed.
-        let ready = backend.wait(&wake, timeout_ms);
+        let ready = match backend.wait(&wake, timeout_ms) {
+            Ok(ready) => ready,
+            Err(_) => break,
+        };
         if ready.woke && wake.closed() {
             break;
         }
@@ -104,7 +116,9 @@ fn event_thread_main(channel: usize, evsys: c_int, lock: &'static ReentrantMutex
             }
             // SAFETY: as above; the lock excludes all other channel access.
             let data = unsafe { &*(channel as *const ChannelData) };
-            data.process_fd_events(&events);
+            if data.process_fd_events(&events).is_err() {
+                break;
+            }
         }
     }
 }
