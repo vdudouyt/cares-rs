@@ -15,7 +15,13 @@ impl AsyncClient {
     ) -> Result<ReservedQuery, AresError> {
         // Constructed queries validate the wide EDNSPSZ here, before spawning.
         self.edns_udp_size()?;
-        let payload = self.with_edns(dns_query_payload(name, qtype, qclass, self.recursion_desired())?)?;
+        let payload = self.with_edns(dns_query_payload(
+            name,
+            qtype,
+            qclass,
+            self.recursion_desired(),
+            self.shared.next_u16(),
+        )?)?;
         if no_servers(self) {
             return Err(ARES_ENOSERVER.into());
         }
@@ -76,21 +82,19 @@ pub(crate) fn dns_query_payload(
     qtype: u32,
     qclass: u32,
     rd: bool,
+    transaction_id: u16,
 ) -> Result<ByteBuf, AresError> {
-    let transaction_id = rand::thread_rng().r#gen::<u16>();
-    let packet = build_query(name, qclass, qtype, transaction_id, rd, 0)?;
-    Ok(ByteBuf::from(packet.as_slice()))
+    build_query(name, qclass, qtype, transaction_id, rd, 0)
 }
 
 /// Duplicate a caller-supplied record via serialize/parse, replace query[0]'s
 /// name, and stamp a fresh id.
-pub(super) fn payload_from_template(template: &ares_dns_record_t, name: &str) -> Result<ByteBuf, AresError> {
+pub(super) fn payload_from_template(template: &ares_dns_record_t, name: &str, id: u16) -> Result<ByteBuf, AresError> {
     let wire = write_record(template)?;
     let mut rec = parse_record(&wire, 0)?;
     rec.query_set_name(0, name)?;
-    rec.set_id(rand::thread_rng().r#gen::<u16>());
-    let out = write_record(&rec)?;
-    Ok(ByteBuf::from(out.as_slice()))
+    rec.set_id(id);
+    Ok(write_record(&rec)?.into())
 }
 
 /// The pure body of ares_create_query/ares_mkquery: escaped-name analysis, RFC
@@ -275,11 +279,11 @@ mod tests {
 
     #[test]
     fn query_payload_writes_class_and_rd_flag() {
-        let p = dns_query_payload("example.com", 1, 3, true).expect("payload");
+        let p = dns_query_payload("example.com", 1, 3, true, 0).expect("payload");
         assert_eq!(p[2], 0x01);
         assert_eq!(&p[p.len() - 2..], &3u16.to_be_bytes());
 
-        let p = dns_query_payload("example.com", 1, 1, false).expect("payload");
+        let p = dns_query_payload("example.com", 1, 1, false, 0).expect("payload");
         assert_eq!(p[2] & 0x01, 0);
         assert_eq!(&p[p.len() - 2..], &1u16.to_be_bytes());
     }
@@ -356,7 +360,7 @@ mod tests {
         use crate::ffi::dns_record::ARES_FLAG_RD;
         let mut rec = ares_dns_record_t::new(7, ARES_FLAG_RD, 0, 0);
         rec.query_add("a.example", 1, 3).expect("query_add");
-        let payload = payload_from_template(&rec, "b.example").expect("template payload");
+        let payload = payload_from_template(&rec, "b.example", 7).expect("template payload");
         let parsed = parse_record(&payload, 0).expect("parse payload");
         let (name, qtype, qclass) = parsed.query_at(0).expect("query");
         assert_eq!(name.to_str().expect("name"), "b.example");

@@ -174,7 +174,7 @@ fn take_num_arg<T: FromStr>(keyword: &str, val: &str) -> Result<T, ParseError> {
 }
 
 pub fn apply_env_overrides(config: &mut SysConfig) {
-    if let Ok(val) = std::env::var("LOCALDOMAIN") {
+    if let Ok(Some(val)) = fallible_collections2::env::var_in("LOCALDOMAIN", crate::mem::allocator()) {
         let val = val.trim();
         if !val.is_empty() {
             config.search = val.split_whitespace().map(String::from).collect();
@@ -182,7 +182,7 @@ pub fn apply_env_overrides(config: &mut SysConfig) {
         }
     }
 
-    if let Ok(val) = std::env::var("RES_OPTIONS") {
+    if let Ok(Some(val)) = fallible_collections2::env::var_in("RES_OPTIONS", crate::mem::allocator()) {
         let val = val.trim();
         if !val.is_empty() {
             let opts_str = val.strip_prefix("options").map(|s| s.trim_start()).unwrap_or(val);

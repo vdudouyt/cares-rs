@@ -332,7 +332,7 @@ fn thread_token() -> usize {
     {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::thread::current().id().hash(&mut hasher);
+        (unsafe { libc::pthread_self() } as usize).hash(&mut hasher);
         hasher.finish() as usize
     }
 }

@@ -47,7 +47,7 @@ impl AsyncClient {
 
     fn maybe_spawn_probe(&self, q: &QueryState) {
         let chance = q.opts.failover_chance;
-        if chance == 0 || !rand::thread_rng().r#gen::<u16>().is_multiple_of(chance) {
+        if chance == 0 || !self.shared.next_u16().is_multiple_of(chance) {
             return;
         }
         let Some(server) = self.shared.health.borrow().pick_probe(q.opts.failover_delay, q.server) else { return };
@@ -243,7 +243,13 @@ impl AsyncClient {
             plugin.on_send(&cx, &mut wire)?;
         }
         let deadline = Instant::now()
-            + calc_query_timeout(q.opts.timeout, q.try_count, self.servers.len(), q.opts.maxtimeout);
+            + calc_query_timeout(
+                q.opts.timeout,
+                q.try_count,
+                self.servers.len(),
+                q.opts.maxtimeout,
+                self.shared.next_u16(),
+            );
         let sent = if q.use_tcp {
             conn.send(&frame_tcp(&wire), deadline).await
         } else {
@@ -507,6 +513,7 @@ fn calc_query_timeout(
     try_count: u32,
     nservers: usize,
     maxtimeout: Option<Duration>,
+    jitter: u16,
 ) -> Duration {
     let mut timeout = base;
     let rounds = (try_count as usize)
@@ -521,8 +528,7 @@ fn calc_query_timeout(
             }
         }
         // Jitter: r / u16::MAX * 0.5 subtracted (upstream float arithmetic).
-        let r = rand::thread_rng().r#gen::<u16>();
-        let delta_multiplier = (r as f64 / u16::MAX as f64) * 0.5;
+        let delta_multiplier = (jitter as f64 / u16::MAX as f64) * 0.5;
         timeout = timeout.mul_f64(1.0 - delta_multiplier);
     }
     if timeout < base {
@@ -601,15 +607,15 @@ mod tests {
     fn query_timeout_doubles_per_round_and_caps() {
         let base = Duration::from_millis(100);
         // First attempt: exactly the base timeout.
-        assert_eq!(calc_query_timeout(base, 0, 2, None), base);
+        assert_eq!(calc_query_timeout(base, 0, 2, None, 0), base);
         // After one full round: 2x, jittered into [1x, 2x].
-        let t = calc_query_timeout(base, 2, 2, None);
+        let t = calc_query_timeout(base, 2, 2, None, u16::MAX / 2);
         assert!(t >= Duration::from_millis(100) && t <= Duration::from_millis(200));
         // Two rounds: 4x, capped at 250ms, jittered into [125, 250].
-        let t = calc_query_timeout(base, 4, 2, Some(Duration::from_millis(250)));
+        let t = calc_query_timeout(base, 4, 2, Some(Duration::from_millis(250)), u16::MAX / 2);
         assert!(t >= Duration::from_millis(125) && t <= Duration::from_millis(250));
         // A cap below the base never reduces the base timeout.
-        let t = calc_query_timeout(base, 0, 1, Some(Duration::from_millis(10)));
+        let t = calc_query_timeout(base, 0, 1, Some(Duration::from_millis(10)), 0);
         assert_eq!(t, base);
     }
 }

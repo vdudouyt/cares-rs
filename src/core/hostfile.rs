@@ -1,9 +1,15 @@
-use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
 
 use crate::mem::{String, Vec};
+
+fn fs_io_error(e: fallible_collections2::fs::Error) -> std::io::Error {
+    match e {
+        fallible_collections2::fs::Error::Os(n) => std::io::Error::from_raw_os_error(n),
+        _ => std::io::ErrorKind::InvalidData.into(),
+    }
+}
 
 /// Address family filter for lookups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,14 +82,9 @@ impl Hosts {
     }
 
     pub fn from_path<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
-        let mut file = std::fs::File::open(path)?;
-        let mut bytes = crate::mem::ByteBuf::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = file.read(&mut chunk)?;
-            if n == 0 { break; }
-            bytes.extend_from_slice(&chunk[..n]);
-        }
+        let path = path.as_ref().to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let bytes = fallible_collections2::fs::read_to_end_in(path, crate::mem::allocator())
+            .map_err(fs_io_error)?;
         let content = std::str::from_utf8(&bytes)
             .map_err(|_| std::io::ErrorKind::InvalidData)?;
         Ok(Self::parse(content))

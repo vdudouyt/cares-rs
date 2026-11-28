@@ -183,7 +183,7 @@ impl AsyncClient {
 
         let cancelled = &cancelled;
         let sub = |i: usize| {
-            let payload = dns_query_payload(name, u32::from(rtypes[i]), u32::from(ARES_CLASS_IN), rd)
+            let payload = dns_query_payload(name, u32::from(rtypes[i]), u32::from(ARES_CLASS_IN), rd, self.shared.next_u16())
                 .and_then(|p| self.with_edns(p))
                 .and_then(|p| self.reserve(p));
             async move {
@@ -549,10 +549,10 @@ pub(super) fn hostaliases_lookup(hostname: &str, no_aliases: bool) -> Result<Opt
     if no_aliases || hostname.contains('.') {
         return Ok(None);
     }
-    let Ok(aliases_path) = std::env::var("HOSTALIASES") else {
+    let Ok(Some(aliases_path)) = fallible_collections2::env::var_in("HOSTALIASES", crate::mem::allocator()) else {
         return Ok(None);
     };
-    match std::fs::read_to_string(&aliases_path) {
+    match fallible_collections2::fs::read_to_string_in(&aliases_path, crate::mem::allocator()) {
         Ok(content) => {
             for line in content.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
@@ -562,7 +562,7 @@ pub(super) fn hostaliases_lookup(hostname: &str, no_aliases: bool) -> Result<Opt
             }
             Ok(None)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(ARES_EFILE),
+        Err(fallible_collections2::fs::Error::Os(e)) if e == libc::EACCES => Err(ARES_EFILE),
         Err(_) => Ok(None),
     }
 }

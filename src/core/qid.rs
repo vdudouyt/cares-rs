@@ -4,13 +4,9 @@
 //! ends. Because a shared socket only ever carries this channel's queries, a
 //! per-socket inbox keyed by qid can never see a clash.
 
-use crate::mem::HashSet;
-use crate::mem::Rc;
-
-use crate::mem::ByteBuf;
+use crate::mem::{ByteBuf, HashSet, Rc};
 
 use crate::core::async_client::ChannelShared;
-use rand::Rng;
 
 /// Random draws before falling back to a linear scan for a free id.
 const RANDOM_TRIES: usize = 64;
@@ -28,11 +24,11 @@ impl QidRegistry {
         self.in_flight.len()
     }
 
-    /// A fresh id not in flight; `None` only when all 65536 are taken.
-    fn pick(&self) -> Option<u16> {
-        let mut rng = rand::thread_rng();
+    /// A fresh id not in flight; `None` when all 65536 are taken or the set
+    /// cannot grow.
+    fn pick(&self, shared: &ChannelShared) -> Option<u16> {
         for _ in 0..RANDOM_TRIES {
-            let id = rng.r#gen::<u16>();
+            let id = shared.next_u16();
             if !self.in_flight.contains(&id) {
                 return Some(id);
             }
@@ -51,7 +47,7 @@ impl QidLease {
     /// Reserve a fresh id; `None` if every id is in flight.
     pub(crate) fn reserve(shared: &Rc<ChannelShared>) -> Option<Self> {
         let mut reg = shared.qids.borrow_mut();
-        let id = reg.pick()?;
+        let id = reg.pick(shared)?;
         reg.in_flight.insert(id);
         Some(QidLease { id, shared: shared.clone() })
     }

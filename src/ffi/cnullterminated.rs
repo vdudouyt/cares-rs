@@ -31,7 +31,9 @@ where T: Copy + PartialEq + Nullable
         }
     }
 
-    let mut v = unsafe { Vec::from_raw_parts(ptr, len, len) };
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let mut v = Vec::from_slice(slice);
     v.pop(); // drop sentinel
+    unsafe { crate::mem::drop_box(std::ptr::slice_from_raw_parts_mut(ptr, len)) };
     v
 }

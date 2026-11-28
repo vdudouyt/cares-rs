@@ -299,11 +299,11 @@ impl ServerCookie {
     /// COOKIE value for this query, advancing INITIAL → GENERATED and regenerating
     /// the client cookie only from a cleared state. `None` means do not send a
     /// cookie (UNSUPPORTED).
-    pub(crate) fn cookie_for_query(&mut self) -> Option<ArrayVec<u8, 40>> {
+    pub(crate) fn cookie_for_query(&mut self, rng: &mut impl rand::Rng) -> Option<ArrayVec<u8, 40>> {
         match self.state {
             CookieState::Unsupported => return None,
             CookieState::Initial => {
-                self.client = rand::thread_rng().gen::<[u8; 8]>();
+                self.client = rng.gen::<[u8; 8]>();
                 self.client_ts = Some(Instant::now());
                 self.server.clear();
                 self.state = CookieState::Generated;
@@ -396,6 +396,9 @@ impl ServerCookie {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::SeedableRng;
+
+    fn rng() -> rand::rngs::StdRng { rand::rngs::StdRng::seed_from_u64(1) }
 
     fn query() -> ByteBuf {
         let mut q = ByteBuf::from([
@@ -515,7 +518,7 @@ mod tests {
     #[test]
     fn cookie_state_machine() {
         let mut c = ServerCookie::default();
-        let client = c.cookie_for_query().unwrap();
+        let client = c.cookie_for_query(&mut rng()).unwrap();
         assert_eq!(client.len(), 8);
         assert_eq!(c.state, CookieState::Generated);
 
@@ -540,7 +543,7 @@ mod tests {
         // An 8-byte echoed client cookie is valid: nothing stored, server marked
         // UNSUPPORTED, reply accepted.
         let mut c = ServerCookie::default();
-        let client = c.cookie_for_query().unwrap();
+        let client = c.cookie_for_query(&mut rng()).unwrap();
         let sent: [u8; 8] = client[..8].try_into().unwrap();
         assert_eq!(
             c.validate_response(&response_with_cookie(&client), Some(&sent), 0),
@@ -550,7 +553,7 @@ mod tests {
 
         // A real server cookie (16 bytes) instead confirms SUPPORTED.
         let mut c = ServerCookie::default();
-        let mut client = c.cookie_for_query().unwrap();
+        let mut client = c.cookie_for_query(&mut rng()).unwrap();
         let sent: [u8; 8] = client[..8].try_into().unwrap();
         client.try_extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         assert_eq!(

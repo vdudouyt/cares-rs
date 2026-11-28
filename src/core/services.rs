@@ -1,5 +1,4 @@
-use crate::mem::{ByteBuf, HashMap, String};
-use std::io::Read;
+use crate::mem::{HashMap, String};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Protocol {
@@ -24,15 +23,13 @@ impl Default for Services {
 
 impl Services {
     pub fn from_path(path: &str) -> Result<Self, std::io::Error> {
-        let mut file = std::fs::File::open(path)?;
-        let mut bytes = ByteBuf::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            let n = file.read(&mut chunk)?;
-            if n == 0 { break; }
-            bytes.extend_from_slice(&chunk[..n]);
-        }
-        let content = std::str::from_utf8(&bytes).map_err(|_| std::io::ErrorKind::InvalidData)?;
+        let bytes = fallible_collections2::fs::read_to_end_in(path, crate::mem::allocator())
+            .map_err(|e| match e {
+                fallible_collections2::fs::Error::Os(n) => std::io::Error::from_raw_os_error(n),
+                _ => std::io::ErrorKind::InvalidData.into(),
+            })?;
+        let content = std::str::from_utf8(&bytes)
+            .map_err(|_| std::io::ErrorKind::InvalidData)?;
         let mut entries = HashMap::new();
 
         for line in content.lines() {

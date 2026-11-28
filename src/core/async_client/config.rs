@@ -496,7 +496,12 @@ impl AsyncClient {
 
 fn build_sysconfig(path: Option<&str>) -> SysConfig {
     let path = path.unwrap_or("/etc/resolv.conf");
-    let try_resolv_conf = || std::fs::read_to_string(path).ok()?.parse::<SysConfig>().ok();
+    let try_resolv_conf = || {
+        fallible_collections2::fs::read_to_string_in(path, crate::mem::allocator())
+            .ok()?
+            .parse::<SysConfig>()
+            .ok()
+    };
     let mut config = try_resolv_conf().unwrap_or_else(SysConfig::default);
     crate::core::sysconfig::apply_env_overrides(&mut config);
     config

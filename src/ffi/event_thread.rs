@@ -11,7 +11,7 @@
 use super::*;
 use crate::ffi::event_backend::{Backend, WakePipe, WakeSender};
 use crate::ffi::channel::{channel_access, ReentrantMutex};
-use std::thread::JoinHandle;
+use fallible_collections2::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Upper bound on the event thread's wait; new work wakes it via the wake pipe.
@@ -20,7 +20,7 @@ const EVENT_MAX_WAIT_MS: u128 = 1000;
 /// A running event thread, owned by its channel (`ChannelData::event`).
 pub(crate) struct EventThread {
     wake: WakeSender,
-    join: JoinHandle<()>,
+    join: JoinHandle,
 }
 
 impl EventThread {
@@ -41,9 +41,12 @@ pub(crate) fn start(channel: *mut ChannelData) -> bool {
     let raw = channel as usize;
     // SAFETY: as above; done before the thread exists, so nothing races it.
     let evsys = unsafe { (*channel).begin_event_mode() };
-    let spawned = std::thread::Builder::new()
-        .spawn(move || event_thread_main(raw, evsys, lock, reader));
-    let Ok(join) = spawned else { return false };
+    let Ok(join) = fallible_collections2::thread::spawn(
+        move || event_thread_main(raw, evsys, lock, reader),
+        crate::mem::allocator(),
+    ) else {
+        return false;
+    };
     // Stored under the channel lock: the thread may already be running a turn.
     let _guard = lock.lock();
     // SAFETY: as above; the lock excludes the thread's access to the channel.

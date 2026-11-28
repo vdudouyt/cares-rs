@@ -95,7 +95,12 @@ impl Plugin for EdnsPlugin {
         // Cookies are deliberately not used over TCP: strip a stale one (e.g.
         // after a BADCOOKIE-driven upgrade). A server known not to support
         // them, or no longer in the list, gets none either.
-        let cookie = if cx.use_tcp { None } else { self.with_cookie(cx, ServerCookie::cookie_for_query).flatten() };
+        let mut rng = cx.client.shared.rng.borrow_mut();
+        let cookie = if cx.use_tcp {
+            None
+        } else {
+            self.with_cookie(cx, |c| c.cookie_for_query(&mut *rng)).flatten()
+        };
         set_cookie(packet, cookie.as_deref())
     }
 

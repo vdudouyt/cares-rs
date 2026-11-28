@@ -140,8 +140,8 @@ pub(crate) unsafe fn free_addrinfo_nodes(mut node: *mut ares_addrinfo_node) {
         let next = (unsafe { &*node }).ai_next;
         if !(unsafe { &*node }).ai_addr.is_null() {
             match (unsafe { &*node }).ai_family {
-                libc::AF_INET => { drop(unsafe { crate::mem::from_raw((*node).ai_addr as *mut libc::sockaddr_in) }); }
-                libc::AF_INET6 => { drop(unsafe { crate::mem::from_raw((*node).ai_addr as *mut libc::sockaddr_in6) }); }
+                libc::AF_INET => { unsafe { crate::mem::drop_box((*node).ai_addr as *mut libc::sockaddr_in) }; }
+                libc::AF_INET6 => { unsafe { crate::mem::drop_box((*node).ai_addr as *mut libc::sockaddr_in6) }; }
                 _ => {}
             }
         }
@@ -154,11 +154,11 @@ pub(crate) unsafe fn free_addrinfo_nodes(mut node: *mut ares_addrinfo_node) {
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ares_freeaddrinfo(ai: *mut ares_addrinfo) {
     if ai.is_null() { return; }
-    let ai = unsafe { crate::mem::from_raw(ai) };
+    let ai_ref = unsafe { &*ai };
 
-    unsafe { free_addrinfo_nodes(ai.nodes) };
+    unsafe { free_addrinfo_nodes(ai_ref.nodes) };
 
-    let mut cname = ai.cnames;
+    let mut cname = ai_ref.cnames;
     while !cname.is_null() {
         let next = unsafe { (*cname).next };
         if !unsafe { (*cname).alias }.is_null() {
@@ -171,7 +171,8 @@ pub unsafe extern "C" fn ares_freeaddrinfo(ai: *mut ares_addrinfo) {
         cname = next;
     }
 
-    if !ai.name.is_null() {
-        drop(unsafe { CString::from_raw(ai.name) });
+    if !ai_ref.name.is_null() {
+        drop(unsafe { CString::from_raw(ai_ref.name) });
     }
+    unsafe { crate::mem::drop_box(ai) };
 }

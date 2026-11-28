@@ -26,7 +26,8 @@ impl Plugin for Dns0x20Plugin {
     /// Randomize once per UDP query; retries keep the same case.
     fn on_start(&self, cx: &Ctx, payload: &mut crate::mem::ByteBuf) {
         if Self::enabled(cx) {
-            let _ = randomize_question_name(payload);
+            let mut rng = cx.client.shared.rng.borrow_mut();
+            let _ = randomize_question_name(payload, &mut *rng);
         }
     }
 
@@ -69,9 +70,8 @@ fn question_range(buf: &[u8]) -> Option<Range<usize>> {
 
 /// Validate before mutating. Label lengths (0..=63) are never ASCII letters,
 /// so the validated wire name can be randomized directly, without a buffer.
-fn randomize_question_name(buf: &mut [u8]) -> Option<()> {
+fn randomize_question_name(buf: &mut [u8], rng: &mut impl rand::Rng) -> Option<()> {
     let range = question_range(buf)?;
-    let mut rng = rand::thread_rng();
     for byte in buf.get_mut(range)? {
         if byte.is_ascii_alphabetic() {
             if rng.r#gen::<bool>() {
@@ -98,6 +98,9 @@ fn question_matches_case(resp: &[u8], expected: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::SeedableRng;
+
+    fn rng() -> rand::rngs::StdRng { rand::rngs::StdRng::seed_from_u64(1) }
 
     fn query() -> crate::mem::ByteBuf {
         crate::mem::ByteBuf::from([
@@ -110,7 +113,7 @@ mod tests {
     fn question_name_case_and_randomization() {
         let mut q = query();
         assert_eq!(question_name(&q), Some(&b"\x07example\x03com\0"[..]));
-        randomize_question_name(&mut q).unwrap();
+        randomize_question_name(&mut q, &mut rng()).unwrap();
         let randomized = question_name(&q).unwrap();
         assert_eq!(randomized.len(), 13);
         assert!(question_matches_case(&q, randomized));
@@ -124,7 +127,7 @@ mod tests {
         for len in 0..40 {
             let mut buf = vec![0xff; len];
             let _ = question_name(&buf);
-            let _ = randomize_question_name(&mut buf);
+            let _ = randomize_question_name(&mut buf, &mut rng());
         }
     }
 
@@ -149,13 +152,13 @@ mod tests {
         }
         packet.push(0);
         assert_eq!(question_name(&packet).unwrap().len(), 255);
-        randomize_question_name(&mut packet).unwrap();
+        randomize_question_name(&mut packet, &mut rng()).unwrap();
 
         packet[204] = 62; // Increase the final label beyond the DNS name limit.
         let end = packet.len() - 1;
         packet.insert(end, b'a');
         let before = packet.clone();
-        assert!(randomize_question_name(&mut packet).is_none());
+        assert!(randomize_question_name(&mut packet, &mut rng()).is_none());
         assert_eq!(packet, before);
     }
 }

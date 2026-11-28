@@ -167,10 +167,16 @@ pub(crate) struct ChannelShared {
     pub server_state_hook: RefCell<Option<ServerStateHook>>,
     /// The channel's in-flight transaction ids.
     pub qids: RefCell<QidRegistry>,
+    /// Channel-owned, nonallocating RNG state (ChaCha12). Seeded once from the
+    /// OS; all per-query randomness comes from this instance.
+    pub rng: RefCell<rand::rngs::StdRng>,
 }
 
 impl ChannelShared {
     pub(crate) fn new() -> Rc<Self> {
+        use rand::{RngCore, SeedableRng};
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
         crate::mem::rc(ChannelShared {
             health: RefCell::new(ServerHealth::default()),
             cache: RefCell::new(QueryCache::default()),
@@ -178,7 +184,13 @@ impl ChannelShared {
             udp_pool: RefCell::new(UdpPool::new()),
             server_state_hook: RefCell::new(None),
             qids: RefCell::new(QidRegistry::default()),
+            rng: RefCell::new(rand::rngs::StdRng::from_seed(seed)),
         })
+    }
+
+    pub(crate) fn next_u16(&self) -> u16 {
+        use rand::Rng;
+        self.rng.borrow_mut().r#gen()
     }
 }
 
@@ -245,8 +257,8 @@ impl AsyncClient {
         use_env: bool,
     ) -> Option<HostLookup> {
         if use_env {
-            if let Ok(path) = std::env::var("CARES_HOSTS") {
-                return Hosts::from_path(path).ok().and_then(|h| h.lookup(name, family));
+            if let Ok(Some(path)) = fallible_collections2::env::var_in("CARES_HOSTS", crate::mem::allocator()) {
+                return Hosts::from_path(path.as_str()).ok().and_then(|h| h.lookup(name, family));
             }
         }
         self.hostsfile().lookup(name, family)

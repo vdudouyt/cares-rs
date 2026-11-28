@@ -25,58 +25,64 @@ pub(crate) type Malloc = unsafe extern "C" fn(usize) -> *mut c_void;
 pub(crate) type Free = unsafe extern "C" fn(*mut c_void);
 pub(crate) type Realloc = unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void;
 
-#[derive(Clone, Copy)]
-struct Hooks {
-    malloc: Malloc,
-    realloc: Realloc,
-    free: Free,
+pub(crate) fn allocator() -> fc::Alloc {
+    *crate::CARES_ALLOCATOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-const SYSTEM: Hooks = Hooks { malloc: libc::malloc, realloc: libc::realloc, free: libc::free };
-static LIBRARY: Mutex<(usize, Hooks)> = Mutex::new((0, SYSTEM));
-
-fn hooks() -> Hooks {
-    LIBRARY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1
-}
-
-fn alloc() -> fc::Alloc {
-    let h = hooks();
-    fc::Alloc::new(h.malloc, h.realloc, h.free)
-}
+fn alloc() -> fc::Alloc { allocator() }
 
 #[cold]
+#[track_caller]
 fn oom() -> ! {
     std::process::abort()
 }
 
+#[track_caller]
 fn reserve<T>(r: Result<T, fc::ReserveError>) -> T {
     r.unwrap_or_else(|_| oom())
 }
 
 pub(crate) fn init(malloc: Option<Malloc>, free: Option<Free>, realloc: Option<Realloc>) {
-    let mut state = LIBRARY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(f) = malloc { state.1.malloc = f; }
-    if let Some(f) = free { state.1.free = f; }
-    if let Some(f) = realloc { state.1.realloc = f; }
-    state.0 = state.0.saturating_add(1);
+    let mut state = crate::CARES_ALLOCATOR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = malloc.unwrap_or_else(|| state.malloc_fn());
+    let r = realloc.unwrap_or_else(|| state.realloc_fn());
+    let f = free.unwrap_or_else(|| state.free_fn());
+    *state = fc::Alloc::new(m, r, f);
+    drop(state);
+    let mut inits = crate::CARES_ALLOCATOR_INITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *inits = inits.saturating_add(1);
 }
 
 pub(crate) fn cleanup() {
-    let mut state = LIBRARY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.0 != 0 {
-        state.0 -= 1;
-        if state.0 == 0 { state.1 = SYSTEM; }
+    let mut inits = crate::CARES_ALLOCATOR_INITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *inits == 0 {
+        return;
+    }
+    *inits -= 1;
+    if *inits == 0 {
+        drop(inits);
+        *crate::CARES_ALLOCATOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fc::Alloc::SYSTEM;
     }
 }
 
 pub(crate) fn malloc(size: usize) -> *mut c_void {
     if size == 0 || size > isize::MAX as usize { return ptr::null_mut(); }
-    unsafe { (hooks().malloc)(size) }
+    unsafe { alloc().alloc(size) }
 }
 
 pub(crate) unsafe fn free(ptr: *mut c_void) {
     if !ptr.is_null() {
-        unsafe { (hooks().free)(ptr) };
+        unsafe { alloc().dealloc(ptr) };
     }
 }
 
@@ -149,39 +155,60 @@ pub(crate) fn initialize<T>(storage: Owned<std::mem::MaybeUninit<T>>, value: T) 
     }
 }
 
+/// Ownership header stored immediately before a C-owned value. It carries the
+/// allocator that created the block, so freeing never depends on the current
+/// global default.
+#[repr(C)]
+struct RawHeader {
+    base: *mut u8,
+    alloc: fc::Alloc,
+}
+
 /// Transfer a Box to an owning C handle. Pair with `drop_box`, never libc::free.
-/// Allocator identity for raw pointers while they are owned by C. The box
-/// itself is gone, so the allocator has to travel beside the pointer.
-static RAW: Mutex<Option<std::collections::HashMap<usize, fc::Alloc>>> = Mutex::new(None);
-
-fn raw_key<T: ?Sized>(ptr: *mut T) -> usize {
-    ptr as *const () as usize
-}
-
-fn remember(ptr: usize, a: fc::Alloc) {
-    let mut state = RAW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.get_or_insert_with(std::collections::HashMap::new).insert(ptr, a);
-}
-
-fn recall(ptr: usize) -> fc::Alloc {
-    let mut state = RAW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.as_mut().and_then(|m| m.remove(&ptr)).unwrap_or_else(alloc)
-}
-
+/// Returns NULL if the ownership header cannot be allocated.
 pub(crate) fn into_raw<T: ?Sized>(value: Owned<T>) -> *mut T {
     let (ptr, a) = fc::Box::into_raw_with_allocator(value);
-    remember(raw_key(ptr), a);
-    ptr
-}
-
-pub(crate) unsafe fn from_raw<T: ?Sized>(ptr: *mut T) -> Owned<T> {
-    unsafe { fc::Box::from_raw_in(ptr, recall(raw_key(ptr))) }
+    let layout = unsafe { std::alloc::Layout::for_value_raw(ptr as *const T) };
+    let meta = ptr::metadata(ptr as *const T);
+    let align = layout.align().max(std::mem::align_of::<RawHeader>());
+    let header = std::mem::size_of::<RawHeader>();
+    let Some(total) = header
+        .checked_add(align - 1)
+        .and_then(|n| n.checked_add(layout.size().max(1)))
+    else {
+        unsafe { drop(fc::Box::from_raw_in(ptr, a)) };
+        return ptr::from_raw_parts_mut::<T>(ptr::null_mut::<u8>(), meta);
+    };
+    let base = unsafe { a.alloc(total) }.cast::<u8>();
+    if base.is_null() {
+        unsafe { drop(fc::Box::from_raw_in(ptr, a)) };
+        return ptr::from_raw_parts_mut::<T>(ptr::null_mut::<u8>(), meta);
+    }
+    let data = unsafe { base.add(header).add((base.add(header) as usize).wrapping_neg() & (align - 1)) };
+    unsafe {
+        ptr::write_unaligned(
+            data.sub(header).cast::<RawHeader>(),
+            RawHeader { base, alloc: a },
+        );
+        ptr::copy_nonoverlapping(ptr as *const u8, data, layout.size());
+        a.dealloc_layout(NonNull::new_unchecked(ptr as *mut u8), layout);
+    }
+    ptr::from_raw_parts_mut::<T>(data, ptr::metadata(ptr as *const T))
 }
 
 pub(crate) unsafe fn drop_box<T: ?Sized>(ptr: *mut T) {
-    if !ptr.is_null() {
-        drop(unsafe { fc::Box::from_raw_in(ptr, recall(raw_key(ptr))) });
+    if ptr.is_null() {
+        return;
     }
+    let header = unsafe {
+        ptr::read_unaligned(
+            (ptr as *mut u8)
+                .sub(std::mem::size_of::<RawHeader>())
+                .cast::<RawHeader>(),
+        )
+    };
+    unsafe { ptr::drop_in_place(ptr) };
+    unsafe { header.alloc.dealloc(header.base.cast()) };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -223,6 +250,9 @@ impl<T> FallibleVec<T> {
     }
     pub(crate) fn retain(&mut self, f: impl FnMut(&T) -> bool) { self.0.retain(f); }
     pub(crate) fn as_slice(&self) -> &[T] { self.0.as_slice() }
+}
+impl<T> From<FallibleVec<T>> for Vec<T> {
+    fn from(value: FallibleVec<T>) -> Self { Self(value.0) }
 }
 impl<T> std::ops::Deref for FallibleVec<T> {
     type Target = [T];

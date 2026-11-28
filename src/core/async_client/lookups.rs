@@ -28,6 +28,7 @@ impl AsyncClient {
             u32::from(RECORD_TYPE_PTR),
             u32::from(ARES_CLASS_IN),
             self.recursion_desired(),
+            self.shared.next_u16(),
         )
         .and_then(|p| self.with_edns(p))
         .and_then(|p| self.reserve(p))
@@ -101,6 +102,7 @@ impl AsyncClient {
             u32::from(RECORD_TYPE_PTR),
             u32::from(ARES_CLASS_IN),
             self.recursion_desired(),
+            self.shared.next_u16(),
         )
         .and_then(|p| self.with_edns(p))
         .and_then(|p| self.reserve(p))
@@ -137,9 +139,10 @@ impl AsyncClient {
             return Delivery::Raw { result: Err(e.code()), timeouts: 0 };
         }
         let rd = self.recursion_desired();
+        let id = self.shared.next_u16();
         self.search_plan(
             name,
-            move |candidate| dns_query_payload(candidate, dnstype, dnsclass, rd),
+            move |candidate| dns_query_payload(candidate, dnstype, dnsclass, rd, id),
             retry_server_error,
             true,
         )
@@ -157,9 +160,10 @@ impl AsyncClient {
             Some((name, _, _)) => String::from_utf8_lossy(name.to_bytes()),
             None => return Delivery::Raw { result: Err(ARES_EBADQUERY), timeouts: 0 },
         };
+        let id = self.shared.next_u16();
         self.search_plan(
             name,
-            move |candidate| payload_from_template(&template, candidate),
+            move |candidate| payload_from_template(&template, candidate, id),
             retry_server_error,
             // Upstream duplicates the record unchanged: never synthesize an OPT.
             false,
