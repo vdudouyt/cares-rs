@@ -15,8 +15,12 @@ impl AsyncClient {
 
     /// ares_gethostbyaddr: hosts-file reverse lookup, then a single PTR query.
     pub(crate) async fn gethostbyaddr(self, ip: IpAddr, family: c_int) -> HostReply {
-        if let Some(lookup) = self.hostsfile().and_then(|h| h.reverse_lookup(ip)) {
-            return (Hostent::from_lookup(lookup), 0);
+        if let Some(hosts) = self.hostsfile() {
+            match hosts.reverse_lookup(ip) {
+                Ok(Some(lookup)) => return (Hostent::from_lookup(lookup), 0),
+                Ok(None) => {}
+                Err(e) => return (Err(e), 0),
+            }
         }
 
         if self.servers.is_empty() {
@@ -65,7 +69,10 @@ impl AsyncClient {
         let want_service = (flags & ARES_NI_LOOKUPSERVICE) != 0;
 
         if want_service && !want_host {
-            let service = get_service_string(&Services::default(), addr.port, flags);
+            let service = match get_service_string(&Services::default(), addr.port, flags) {
+                Ok(service) => service,
+                Err(err) => return NameinfoReply { status: err, node: None, service: None, timeouts: 0 },
+            };
             return NameinfoReply { status: ARES_SUCCESS.into(), node: None, service, timeouts: 0 };
         }
 
@@ -78,7 +85,10 @@ impl AsyncClient {
                 .ok()
                 .and_then(|s| CString::new(s.as_bytes()).ok());
             let service = if want_service {
-                get_service_string(&Services::default(), addr.port, flags)
+                match get_service_string(&Services::default(), addr.port, flags) {
+                    Ok(service) => service,
+                    Err(err) => return NameinfoReply { status: err, node: None, service: None, timeouts: 0 },
+                }
             } else {
                 None
             };
@@ -87,7 +97,14 @@ impl AsyncClient {
 
         // ares_getnameinfo delegates the host lookup to ares_gethostbyaddr,
         // which consults the hosts file before issuing a PTR query.
-        if let Some(lookup) = self.hostsfile().and_then(|h| h.reverse_lookup(addr.ip)) {
+        let reverse = match self.hostsfile() {
+            Some(hosts) => hosts.reverse_lookup(addr.ip),
+            None => Ok(None),
+        };
+        if let Some(lookup) = match reverse {
+            Ok(lookup) => lookup,
+            Err(err) => return NameinfoReply { status: err, node: None, service: None, timeouts: 0 },
+        } {
             let Ok(name) = CString::new(lookup.canonical) else {
                 return NameinfoReply {
                     status: crate::ffi::error::ARES_EBADSTR.into(),

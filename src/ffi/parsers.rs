@@ -492,8 +492,9 @@ pub unsafe extern "C" fn ares_expand_name(
     if offset < 0 || offset as usize >= full_buf.len() {
         return ARES_EBADNAME;
     }
-    let Some((cname, consumed)) = expand_name_at(full_buf, offset as usize) else {
-        return ARES_EBADNAME;
+    let (cname, consumed) = match expand_name_at(full_buf, offset as usize) {
+        Ok(expanded) => expanded,
+        Err(e) => return e.code(),
     };
     let out = unsafe { malloc_cstr(cname.as_bytes()) };
     if out.is_null() { return ARES_ENOMEM; }
@@ -513,7 +514,9 @@ pub unsafe extern "C" fn ares_inet_ntop(af: c_int, src: *const c_void, dst: *mut
             let addr = unsafe { *(src as *const [u8; 4]) };
             let mut s = crate::mem::String::new_in(crate::mem::allocator());
             use std::fmt::Write;
-            let _ = write!(s, "{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]);
+            if write!(s, "{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]).is_err() {
+                return std::ptr::null();
+            }
             if s.len() + 1 > size as usize { return std::ptr::null(); }
             unsafe {
                 std::ptr::copy_nonoverlapping(s.as_ptr(), dst as *mut u8, s.len());
@@ -526,7 +529,9 @@ pub unsafe extern "C" fn ares_inet_ntop(af: c_int, src: *const c_void, dst: *mut
             let ip6 = std::net::Ipv6Addr::from(addr);
             let mut s = crate::mem::String::new_in(crate::mem::allocator());
             use std::fmt::Write;
-            let _ = write!(s, "{ip6}");
+            if write!(s, "{ip6}").is_err() {
+                return std::ptr::null();
+            }
             if s.len() + 1 > size as usize { return std::ptr::null(); }
             unsafe {
                 std::ptr::copy_nonoverlapping(s.as_ptr(), dst as *mut u8, s.len());

@@ -2,6 +2,8 @@ use std::io::Read;
 use std::net::IpAddr;
 
 use crate::core::sysconfig::parse_ns_addr;
+use crate::core::AresError;
+use crate::ffi::error::ARES_EBADSTR;
 use crate::mem::{String, Vec};
 
 /// One parsed CSV server entry. `iface` is the optional `%<interface>` scope
@@ -14,15 +16,15 @@ pub struct ParsedServer {
     pub iface: Option<String>,
 }
 
-fn read_text(r: &mut impl Read) -> Option<String> {
+fn read_text(r: &mut impl Read) -> Result<String, AresError> {
     let mut bytes = Vec::new_in(crate::mem::allocator());
     let mut chunk = [0u8; 8192];
     loop {
-        let n = r.read(&mut chunk).ok()?;
+        let n = r.read(&mut chunk).map_err(|_| AresError::from(ARES_EBADSTR))?;
         if n == 0 { break; }
-        bytes.extend_from_slice(&chunk[..n]).ok()?;
+        bytes.extend_from_slice(&chunk[..n])?;
     }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(bytes).map_err(|_| AresError::from(ARES_EBADSTR))
 }
 
 /// Parse a comma/newline/space-separated server list; `[IPv6]:port` and bare
@@ -30,13 +32,13 @@ fn read_text(r: &mut impl Read) -> Option<String> {
 // Kept for callers that do not need scopes; the ffi CSV path uses the
 // scope-aware variant below.
 #[allow(dead_code)]
-pub fn parse_from_reader<R: Read>(mut r: R) -> Option<Vec<(IpAddr, Option<u16>)>> {
+pub fn parse_from_reader<R: Read>(mut r: R) -> Result<Vec<(IpAddr, Option<u16>)>, AresError> {
     let s = read_text(&mut r)?;
     parse_servers_str(&s)
 }
 
 #[allow(dead_code)]
-pub fn parse_servers_str(s: &str) -> Option<Vec<(IpAddr, Option<u16>)>> {
+pub fn parse_servers_str(s: &str) -> Result<Vec<(IpAddr, Option<u16>)>, AresError> {
     let mut out = Vec::new_in(crate::mem::allocator());
 
     // c-ares also accepts space-separated entries.
@@ -45,61 +47,61 @@ pub fn parse_servers_str(s: &str) -> Option<Vec<(IpAddr, Option<u16>)>> {
         if item.contains('%') {
             continue;
         }
-        out.push(parse_ns_addr(item)?).ok()?;
+        out.push(parse_ns_addr(item).ok_or(AresError::from(ARES_EBADSTR))?)?;
     }
 
-    Some(out)
+    Ok(out)
 }
 
 /// Scope-aware variant of [`parse_from_reader`]: preserves `%<interface>`
 /// suffixes instead of skipping those entries.
-pub fn parse_from_reader_scoped<R: Read>(mut r: R) -> Option<Vec<ParsedServer>> {
+pub fn parse_from_reader_scoped<R: Read>(mut r: R) -> Result<Vec<ParsedServer>, AresError> {
     let s = read_text(&mut r)?;
     parse_servers_scoped_str(&s)
 }
 
 /// Scope-aware variant of [`parse_servers_str`]. Accepts `ip[:port][%iface]`,
 /// `[ipv6]:port%iface` and the natural `[ipv6%iface]:port` spelling.
-pub fn parse_servers_scoped_str(s: &str) -> Option<Vec<ParsedServer>> {
+pub fn parse_servers_scoped_str(s: &str) -> Result<Vec<ParsedServer>, AresError> {
     let mut out = Vec::new_in(crate::mem::allocator());
 
     for item in s.split([',', '\n', ' ']).map(|t| t.trim()).filter(|t| !t.is_empty()) {
-        out.push(parse_scoped_server(item)?).ok()?;
+        out.push(parse_scoped_server(item)?)?;
     }
 
-    Some(out)
+    Ok(out)
 }
 
 /// Split a `%<iface>` suffix off one entry, returning the address/port text
 /// and the interface name. `[fe80::1%lo]:5353` keeps the scope inside the
 /// brackets while `[fe80::1]:5353%lo` and `fe80::1%lo` carry it at the end.
-fn parse_scoped_server(item: &str) -> Option<ParsedServer> {
+fn parse_scoped_server(item: &str) -> Result<ParsedServer, AresError> {
     let (addr_text, iface) = match item.find('%') {
-        None => (crate::mem::string_from(item).ok()?, None),
+        None => (crate::mem::string_from(item)?, None),
         Some(pct) => {
             if let Some(close) = item.find(']') {
                 if item.starts_with('[') && pct < close {
                     let iface = &item[pct + 1..close];
                     // Rebuild "[ip]" plus anything after the closing bracket.
-                    let mut addr_text = crate::mem::string_from("[").ok()?;
-                    addr_text.push_str(&item[1..pct]).ok()?;
-                    addr_text.push_str("]").ok()?;
-                    addr_text.push_str(&item[close + 1..]).ok()?;
-                    (addr_text, Some(crate::mem::string_from(iface).ok()?))
+                    let mut addr_text = crate::mem::string_from("[")?;
+                    addr_text.push_str(&item[1..pct])?;
+                    addr_text.push_str("]")?;
+                    addr_text.push_str(&item[close + 1..])?;
+                    (addr_text, Some(crate::mem::string_from(iface)?))
                 } else {
-                    (crate::mem::string_from(&item[..pct]).ok()?, Some(crate::mem::string_from(&item[pct + 1..]).ok()?))
+                    (crate::mem::string_from(&item[..pct])?, Some(crate::mem::string_from(&item[pct + 1..])?))
                 }
             } else {
-                (crate::mem::string_from(&item[..pct]).ok()?, Some(crate::mem::string_from(&item[pct + 1..]).ok()?))
+                (crate::mem::string_from(&item[..pct])?, Some(crate::mem::string_from(&item[pct + 1..])?))
             }
         }
     };
     if iface.as_deref().is_some_and(str::is_empty) {
-        return None;
+        return Err(AresError::from(ARES_EBADSTR));
     }
 
-    let (ip, port) = parse_ns_addr(&addr_text)?;
-    Some(ParsedServer { ip, port, iface })
+    let (ip, port) = parse_ns_addr(&addr_text).ok_or(AresError::from(ARES_EBADSTR))?;
+    Ok(ParsedServer { ip, port, iface })
 }
 
 #[cfg(test)]

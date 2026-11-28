@@ -157,32 +157,30 @@ impl<E: 'static> Runtime<E> {
     /// One host-loop turn: publish fd readiness, wake due timers, and execute
     /// scheduled tasks. `ready(fd, writable)` queries the host's readiness sets.
     /// Pass `None` for `now` to skip non-fd timers for this turn.
-    pub fn process(&self, now: impl Into<Option<Instant>>, ready: impl Fn(i32, bool) -> bool) -> Result<(), crate::mem::NoMemory> {
-        let Some(state) = self.task_state() else { return Ok(()) };
+    pub fn process(&self, now: impl Into<Option<Instant>>, ready: impl Fn(i32, bool) -> bool) {
+        let Some(state) = self.task_state() else { return };
         if state.closed.get() {
-            return Ok(());
+            return;
         }
-        self.reactor.set_ready_fds_with(ready)?;
+        self.reactor.set_ready_fds_with(ready);
         if let Some(now) = now.into() {
             self.reactor.advance_timers(now);
         }
         self.run_ready();
-        Ok(())
     }
 
     /// Like [`process`](Self::process), using an indexed list of
     /// `(fd, readable, writable)` events instead of scanning all sources.
-    pub fn process_events(&self, now: impl Into<Option<Instant>>, events: impl IntoIterator<Item = (i32, bool, bool)>) -> Result<(), crate::mem::NoMemory> {
-        let Some(state) = self.task_state() else { return Ok(()) };
+    pub fn process_events(&self, now: impl Into<Option<Instant>>, events: impl IntoIterator<Item = (i32, bool, bool)>) {
+        let Some(state) = self.task_state() else { return };
         if state.closed.get() {
-            return Ok(());
+            return;
         }
-        self.reactor.set_ready_fds(events)?;
+        self.reactor.set_ready_fds(events);
         if let Some(now) = now.into() {
             self.reactor.advance_timers(now);
         }
         self.run_ready();
-        Ok(())
     }
 
     /// Every `(fd, wants_write)` that a live socket future is waiting on.
@@ -314,7 +312,7 @@ mod tests {
         assert_eq!(result.get(), None, "spawn must not poll inline");
         assert_eq!(rt.active_count(), 1);
         assert_eq!(rt.timeout(Instant::now()), Some(Duration::ZERO));
-        rt.process(Instant::now(), |_, _| false).unwrap();
+        rt.process(Instant::now(), |_, _| false);
         assert_eq!(result.get(), Some(Ok(42)));
         assert_eq!(rt.active_count(), 0);
         assert_eq!(rt.timeout(Instant::now()), None);
@@ -390,7 +388,7 @@ mod tests {
                 }
                 cx.waker().wake_by_ref();
                 cx.waker().wake_by_ref();
-                rt.process(Instant::now(), |_, _| false).unwrap();
+                rt.process(Instant::now(), |_, _| false);
                 Poll::Pending
             }),
             |result| assert_eq!(result, Ok(())),
@@ -442,7 +440,7 @@ mod tests {
 
         rt.run_ready();
         rt.shutdown(|| panic!("repeated shutdown"));
-        rt.process(Instant::now(), |_, _| panic!("closed runtime dispatched I/O")).unwrap();
+        rt.process(Instant::now(), |_, _| panic!("closed runtime dispatched I/O"));
         assert_eq!(callbacks.get(), 2);
         assert_eq!(rt.active_count(), 0);
         assert_eq!(rt.timeout(Instant::now()), None);
@@ -530,9 +528,9 @@ mod tests {
             assert_eq!(received.get(), None);
 
             if indexed {
-                rt.process_events(now, [(11, true, false)]).unwrap();
+                rt.process_events(now, [(11, true, false)]);
             } else {
-                rt.process(now, |fd, writable| fd == 11 && !writable).unwrap();
+                rt.process(now, |fd, writable| fd == 11 && !writable);
             }
             assert_eq!(received.get(), Some(Ok(42)));
             assert!(rt.interests().unwrap().is_empty());
@@ -557,7 +555,7 @@ mod tests {
             assert!(matches!(value, Ok(Ok(()))));
             result.set(true);
         }).unwrap();
-        rt.process(now, |_, _| false).unwrap();
+        rt.process(now, |_, _| false);
         assert!(completed.get());
         assert_eq!(rt.active_count(), 0);
         assert_eq!(rt.timeout(now), None);
@@ -671,15 +669,15 @@ mod tests {
             }), |_| {}).unwrap();
             rt.run_ready();
             if indexed {
-                rt.process_events(None, []).unwrap();
+                rt.process_events(None, []);
             } else {
-                rt.process(None, |_, _| false).unwrap();
+                rt.process(None, |_, _| false);
             }
             assert_eq!(polls.get(), 1, "skipped timers must not wake tasks");
             if indexed {
-                rt.process_events(when, []).unwrap();
+                rt.process_events(when, []);
             } else {
-                rt.process(when, |_, _| false).unwrap();
+                rt.process(when, |_, _| false);
             }
             assert_eq!(polls.get(), 2, "normal turns must wake due timers");
         }

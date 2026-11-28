@@ -10,10 +10,10 @@ use crate::ffi::ares_socket::{
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ares_process_fd(channel: Channel, read_fd: c_int, write_fd: c_int) {
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return; };
-    if process_fd(channeldata, read_fd, write_fd).is_err() {}
+    process_fd(channeldata, read_fd, write_fd);
 }
 
-fn process_fd(channeldata: &ChannelData, read_fd: c_int, write_fd: c_int) -> Result<(), crate::mem::NoMemory> {
+fn process_fd(channeldata: &ChannelData, read_fd: c_int, write_fd: c_int) {
     let mut events = [
         ares_fd_events_t { fd: ARES_SOCKET_BAD, events: 0 },
         ares_fd_events_t { fd: ARES_SOCKET_BAD, events: 0 },
@@ -27,14 +27,14 @@ fn process_fd(channeldata: &ChannelData, read_fd: c_int, write_fd: c_int) -> Res
         events[n] = ares_fd_events_t { fd: write_fd, events: ARES_FD_EVENT_WRITE };
         n += 1;
     }
-    channeldata.process_events(&events[..n], false)
+    channeldata.process_events(&events[..n], false);
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ares_process(channel: Channel, read_fds: &mut libc::fd_set, write_fds: &mut libc::fd_set) {
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return; };
-    if channeldata.process_channel(read_fds, write_fds, false).is_err() {}
+    channeldata.process_channel(read_fds, write_fds, false);
 }
 
 /// Process a batch of fd events in one pass. `events` may be NULL when
@@ -58,17 +58,11 @@ pub unsafe extern "C" fn ares_process_fds(
         // SAFETY: the caller guarantees `events` points to `nevents` entries.
         unsafe { std::slice::from_raw_parts(events, nevents) }
     };
-    match process_fds(channeldata, events, flags) {
-        Ok(()) => ARES_SUCCESS,
-        Err(_) => ARES_ENOMEM,
-    }
+    process_fds(channeldata, events, flags);
+    ARES_SUCCESS
 }
 
-fn process_fds(
-    channeldata: &ChannelData,
-    events: &[ares_fd_events_t],
-    flags: c_uint,
-) -> Result<(), crate::mem::NoMemory> {
+fn process_fds(channeldata: &ChannelData, events: &[ares_fd_events_t], flags: c_uint) {
     let skip = flags & ARES_PROCESS_FLAG_SKIP_NON_FD != 0;
-    channeldata.process_events(events, skip)
+    channeldata.process_events(events, skip);
 }

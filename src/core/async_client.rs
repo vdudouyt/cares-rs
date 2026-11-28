@@ -255,13 +255,22 @@ impl AsyncClient {
         name: &str,
         family: AddressFamily,
         use_env: bool,
-    ) -> Option<HostLookup> {
+    ) -> Result<Option<HostLookup>, AresError> {
         if use_env {
             if let Ok(Some(path)) = fallible_collections2::env::var_in("CARES_HOSTS", crate::mem::allocator()) {
-                return Hosts::from_path(path.as_str()).ok().and_then(|h| h.lookup(name, family));
+                return match Hosts::from_path(path.as_str()) {
+                    Ok(hosts) => hosts.lookup(name, family),
+                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                        Err(ARES_ENOMEM.into())
+                    }
+                    Err(_) => Ok(None),
+                };
             }
         }
-        self.hostsfile()?.lookup(name, family)
+        match self.hostsfile() {
+            Some(hosts) => hosts.lookup(name, family),
+            None => Ok(None),
+        }
     }
 
     /// ares_gethostbyname_file: a synchronous hosts-file-only lookup.
@@ -304,7 +313,7 @@ pub(crate) enum Delivery {
 fn hosts_file_lookup(st: &AsyncClient, name: &str, family: i32) -> Result<HostLookup, AresError> {
     let family_filter = AddressFamily::from_af(family).ok_or(ARES_ENOTFOUND)?;
 
-    let lookup = st.hosts()?.lookup(name, family_filter).ok_or(ARES_ENOTFOUND)?;
+    let lookup = st.hosts()?.lookup(name, family_filter)?.ok_or(ARES_ENOTFOUND)?;
     if lookup.addrs.is_empty() {
         return Err(ARES_ENOTFOUND.into());
     }

@@ -192,19 +192,19 @@ impl ChannelData {
         read_fds: &mut libc::fd_set,
         write_fds: &mut libc::fd_set,
         skip_timeouts: bool,
-    ) -> Result<(), crate::mem::NoMemory> {
+    ) {
         let rf: &libc::fd_set = &*read_fds;
         let wf: &libc::fd_set = &*write_fds;
         self.turn(skip_timeouts, |fd, writable| {
             let set = if writable { wf } else { rf };
             unsafe { libc::FD_ISSET(fd, set as *const libc::fd_set as *mut libc::fd_set) }
-        })
+        });
     }
 
     /// One `ares_process*` turn: hand the caller's readiness to the reactor
     /// (waking io waiters and, unless skipped, due timers), then run every woken task.
-    fn turn(&self, skip_timeouts: bool, ready: impl Fn(i32, bool) -> bool) -> Result<(), crate::mem::NoMemory> {
-        self.rt.process((!skip_timeouts).then(Instant::now), ready)
+    fn turn(&self, skip_timeouts: bool, ready: impl Fn(i32, bool) -> bool) {
+        self.rt.process((!skip_timeouts).then(Instant::now), ready);
     }
 
     pub(crate) fn abort_all(&self, status: c_int) {
@@ -216,9 +216,9 @@ impl ChannelData {
         // Conns are dropped after each pool borrow ends: closing one fires the
         // socket-state callback, which may re-enter (e.g. ares_cancel → here).
         let shared = self.state.borrow().shared.clone();
-        let tcp = shared.tcp_pool.borrow_mut().clear();
+        let tcp = shared.tcp_pool.borrow_mut().take_all();
         drop(tcp);
-        let udp = shared.udp_pool.borrow_mut().clear();
+        let udp = shared.udp_pool.borrow_mut().take_all();
         drop(udp);
         let drops = self.state.borrow().take_pending_drops();
         drop(drops);
@@ -261,8 +261,8 @@ impl ChannelData {
         read_fds: &mut libc::fd_set,
         write_fds: &mut libc::fd_set,
         skip_timeouts: bool,
-    ) -> Result<(), crate::mem::NoMemory> {
-        self.drive_fd_futures(read_fds, write_fds, skip_timeouts)
+    ) {
+        self.drive_fd_futures(read_fds, write_fds, skip_timeouts);
     }
 
     /// Drive explicit fd/event pairs without an `fd_set` (upstream
@@ -272,23 +272,20 @@ impl ChannelData {
         &self,
         events: &[crate::ffi::ares_socket::ares_fd_events_t],
         skip_timeouts: bool,
-    ) -> Result<(), crate::mem::NoMemory> {
+    ) {
         use crate::ffi::ares_socket::{ARES_FD_EVENT_READ, ARES_FD_EVENT_WRITE};
         self.turn(skip_timeouts, |fd, writable| {
             let bit = if writable { ARES_FD_EVENT_WRITE } else { ARES_FD_EVENT_READ };
             events.iter().any(|ev| ev.fd == fd && ev.events & bit != 0)
-        })
+        });
     }
 
     /// The event thread's turn: the backend already says *which* fds are ready,
     /// so each finds its waiters through the reactor's fd index (O(ready fds)).
-    pub(crate) fn process_fd_events(
-        &self,
-        events: &[crate::ffi::ares_socket::ares_fd_events_t],
-    ) -> Result<(), crate::mem::NoMemory> {
+    pub(crate) fn process_fd_events(&self, events: &[crate::ffi::ares_socket::ares_fd_events_t]) {
         use crate::ffi::ares_socket::{ARES_FD_EVENT_READ, ARES_FD_EVENT_WRITE};
         let ready = events.iter().map(|ev| (ev.fd, ev.events & ARES_FD_EVENT_READ != 0, ev.events & ARES_FD_EVENT_WRITE != 0));
-        self.rt.process_events(Instant::now(), ready)
+        self.rt.process_events(Instant::now(), ready);
     }
 
     /// Fire the server-state callback if installed; a stale index is skipped.
@@ -626,8 +623,9 @@ fn set_servers_csv_str(channeldata: &ChannelData, s: &str) -> c_int {
         return set_servers_csv_none(channeldata);
     }
     let mut cursor = Cursor::new(s);
-    let Some(parsed) = servers_csv::parse_from_reader_scoped(&mut cursor) else {
-        return ARES_EBADSTR;
+    let parsed = match servers_csv::parse_from_reader_scoped(&mut cursor) {
+        Ok(parsed) => parsed,
+        Err(e) => return e.code(),
     };
     // Resolve `%<iface>` through the channel's current socket factory. An
     // entry whose interface cannot be resolved (unknown name, or a custom
@@ -646,8 +644,9 @@ fn set_servers_csv_str(channeldata: &ChannelData, s: &str) -> c_int {
     for entry in parsed.into_iter() {
         let scope_id = match entry.iface.as_deref() {
             Some(iface) => match factory.if_nametoindex(iface) {
-                Some(index) => index,
-                None => continue,
+                Ok(Some(index)) => index,
+                Ok(None) => continue,
+                Err(e) => return e.code(),
             },
             None => 0,
         };
@@ -779,6 +778,8 @@ pub unsafe extern "C" fn ares_get_servers_csv(channel: *const ChannelData) -> *m
     unsafe { malloc_cstr(csv.as_bytes()) }
 }
 
+/// Render the server list. This backs a pointer-returning C API, so allocation
+/// failure is reported as NULL; callers that need a status use a different path.
 fn servers_csv(channeldata: &ChannelData) -> Option<crate::mem::String> {
     use std::fmt::Write;
     // Snapshot the list and clone the factory handle before either the state or

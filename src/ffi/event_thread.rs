@@ -84,6 +84,10 @@ fn event_thread_main(channel: usize, evsys: c_int, lock: &'static ReentrantMutex
             // SAFETY: the channel is alive for the lifetime of this thread and
             // the lock excludes every other access while we read it.
             let data = unsafe { &*(channel as *const ChannelData) };
+            // This thread has no C status channel. On allocation failure, stop
+            // cleanly instead of continuing with a partially-applied interest
+            // set; `ares_destroy` still joins it, and synchronous
+            // `ares_process*` callers remain usable.
             let changes = match data.take_interest_changes() {
                 Ok(changes) => changes,
                 Err(_) => break,
@@ -102,7 +106,7 @@ fn event_thread_main(channel: usize, evsys: c_int, lock: &'static ReentrantMutex
         // processed below, so no extra sleep is needed.
         let ready = match backend.wait(&wake, timeout_ms) {
             Ok(ready) => ready,
-            Err(_) => break,
+            Err(_) => break, // no C error channel; exit cleanly (see above)
         };
         if ready.woke && wake.closed() {
             break;
@@ -116,9 +120,7 @@ fn event_thread_main(channel: usize, evsys: c_int, lock: &'static ReentrantMutex
             }
             // SAFETY: as above; the lock excludes all other channel access.
             let data = unsafe { &*(channel as *const ChannelData) };
-            if data.process_fd_events(&events).is_err() {
-                break;
-            }
+            data.process_fd_events(&events);
         }
     }
 }

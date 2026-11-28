@@ -560,17 +560,20 @@ impl CSocketFactory {
     /// Uses the extended table's `aif_nametoindex` when installed, else the
     /// platform call for the default table. A custom legacy table has no
     /// adapter, so scoped names cannot be resolved (returns `None`).
-    pub(crate) fn if_nametoindex(&self, name: &str) -> Option<u32> {
-        let cname = crate::mem::CString::new(name.as_bytes()).ok()?;
+    pub(crate) fn if_nametoindex(
+        &self,
+        name: &str,
+    ) -> Result<Option<u32>, crate::core::AresError> {
+        let cname = crate::mem::CString::new(name.as_bytes())?;
         if let Some(cb) = self.ex.and_then(|ex| ex.aif_nametoindex) {
             let index = unsafe { cb(cname.as_ptr(), self.user_data) };
-            return (index != 0).then_some(index);
+            return Ok((index != 0).then_some(index));
         }
         if self.custom {
-            return None;
+            return Ok(None);
         }
         let index = unsafe { libc::if_nametoindex(cname.as_ptr()) };
-        (index != 0).then_some(index)
+        Ok((index != 0).then_some(index))
     }
 
     /// Render a scope id as an interface name for a scoped server CSV entry.

@@ -2,6 +2,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
 
+use crate::core::AresError;
 use crate::mem::{String, Vec};
 
 fn fs_io_error(e: fallible_collections2::fs::Error) -> std::io::Error {
@@ -166,8 +167,14 @@ impl Hosts {
         None
     }
 
-    pub fn lookup(&self, name: &str, family: AddressFamily) -> Option<HostLookup> {
-        let entry = self.entries.iter().find(|e| e.has_name(name))?;
+    pub fn lookup(
+        &self,
+        name: &str,
+        family: AddressFamily,
+    ) -> Result<Option<HostLookup>, AresError> {
+        let Some(entry) = self.entries.iter().find(|e| e.has_name(name)) else {
+            return Ok(None);
+        };
 
         let addrs: Vec<IpAddr> = crate::mem::collect_vec(
             entry
@@ -179,43 +186,45 @@ impl Hosts {
                     AddressFamily::Ipv4 => ip.is_ipv4(),
                     AddressFamily::Ipv6 => ip.is_ipv6(),
                 }),
-        ).ok()?;
+        )?;
         if addrs.is_empty() {
-            return None;
+            return Ok(None);
         }
 
-        Some(HostLookup {
-            canonical: crate::mem::string_from(entry.canonical()).ok()?,
+        Ok(Some(HostLookup {
+            canonical: crate::mem::string_from(entry.canonical())?,
             aliases: entry_alias_list(entry)?,
             addrs,
-        })
+        }))
     }
 
-    pub fn reverse_lookup(&self, ip: IpAddr) -> Option<HostLookup> {
-        let entry = self.entries.iter().find(|e| e.ips.contains(&ip))?;
+    pub fn reverse_lookup(&self, ip: IpAddr) -> Result<Option<HostLookup>, AresError> {
+        let Some(entry) = self.entries.iter().find(|e| e.ips.contains(&ip)) else {
+            return Ok(None);
+        };
         let addrs: Vec<IpAddr> = crate::mem::collect_vec(
             entry
                 .ips
                 .iter()
                 .copied()
                 .filter(|candidate| candidate.is_ipv4() == ip.is_ipv4()),
-        ).ok()?;
+        )?;
 
-        Some(HostLookup {
-            canonical: crate::mem::string_from(entry.canonical()).ok()?,
+        Ok(Some(HostLookup {
+            canonical: crate::mem::string_from(entry.canonical())?,
             aliases: entry_alias_list(entry)?,
             addrs,
-        })
+        }))
     }
 }
 
 /// Names after the primary, capped at the upstream 100-alias limit.
-fn entry_alias_list(entry: &HostEntry) -> Option<Vec<String>> {
+fn entry_alias_list(entry: &HostEntry) -> Result<Vec<String>, AresError> {
     let mut out = crate::mem::empty_vec();
     for name in entry.names.iter().skip(1).take(MAX_HOST_ALIASES) {
-        out.push(name.clone_in(crate::mem::allocator()).ok()?).ok()?;
+        out.push(name.clone_in(crate::mem::allocator())?)?;
     }
-    Some(out)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -293,7 +302,7 @@ fd00::10        myserver
     fn test_lookup_localhost() {
         let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
-        let result = hosts.lookup("localhost", AddressFamily::Any);
+        let result = hosts.lookup("localhost", AddressFamily::Any).unwrap();
         assert!(result.is_some());
         let result = result.unwrap();
         assert_eq!(result.addrs.len(), 2); // 127.0.0.1 and ::1
@@ -307,7 +316,7 @@ fd00::10        myserver
     fn test_lookup_ipv4_only() {
         let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
-        let result = hosts.lookup("localhost", AddressFamily::Ipv4);
+        let result = hosts.lookup("localhost", AddressFamily::Ipv4).unwrap();
         assert!(result.is_some());
         let result = result.unwrap();
         assert_eq!(result.addrs.len(), 1);
@@ -318,7 +327,7 @@ fd00::10        myserver
     fn test_lookup_ipv6_only() {
         let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
-        let result = hosts.lookup("localhost", AddressFamily::Ipv6);
+        let result = hosts.lookup("localhost", AddressFamily::Ipv6).unwrap();
         assert!(result.is_some());
         let result = result.unwrap();
         assert_eq!(result.addrs.len(), 1);
@@ -329,7 +338,7 @@ fd00::10        myserver
     fn test_lookup_multiple_ips() {
         let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
-        let result = hosts.lookup("myserver", AddressFamily::Any);
+        let result = hosts.lookup("myserver", AddressFamily::Any).unwrap();
         assert!(result.is_some());
         let result = result.unwrap();
         assert_eq!(result.addrs.len(), 3); // two IPv4, one IPv6
@@ -345,7 +354,7 @@ fd00::10        myserver
         ).unwrap();
         assert_eq!(hosts.entries.len(), 1);
 
-        let result = hosts.lookup("alias1", AddressFamily::Any).unwrap();
+        let result = hosts.lookup("alias1", AddressFamily::Any).unwrap().unwrap();
         assert_eq!(result.canonical, "primary.example");
         assert_eq!(result.aliases.as_slice(), &["alias1", "alias2", "alias3"]);
         assert_eq!(
@@ -359,7 +368,7 @@ fd00::10        myserver
         // A reverse lookup of the second line's address sees the whole group.
         let rev = hosts
             .reverse_lookup(IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8)))
-            .unwrap();
+            .unwrap().unwrap();
         assert_eq!(rev.canonical, "primary.example");
         assert_eq!(rev.aliases.as_slice(), &["alias1", "alias2", "alias3"]);
         assert_eq!(rev.addrs.len(), 2);
@@ -372,7 +381,7 @@ fd00::10        myserver
             line.push_str(&format!(" alias{i}")).unwrap();
         }
         let hosts = Hosts::parse(&line).unwrap();
-        let result = hosts.lookup("primary", AddressFamily::Any).unwrap();
+        let result = hosts.lookup("primary", AddressFamily::Any).unwrap().unwrap();
         assert_eq!(result.aliases.len(), MAX_HOST_ALIASES);
     }
 
@@ -380,7 +389,7 @@ fd00::10        myserver
     fn test_lookup_by_alias() {
         let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
-        let result = hosts.lookup("loopback", AddressFamily::Any);
+        let result = hosts.lookup("loopback", AddressFamily::Any).unwrap();
         assert!(result.is_some());
         let result = result.unwrap();
         assert_eq!(result.canonical, "localhost");
@@ -390,10 +399,10 @@ fd00::10        myserver
     fn test_lookup_case_insensitive() {
         let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
-        let result = hosts.lookup("LOCALHOST", AddressFamily::Any);
+        let result = hosts.lookup("LOCALHOST", AddressFamily::Any).unwrap();
         assert!(result.is_some());
 
-        let result = hosts.lookup("MyServer", AddressFamily::Any);
+        let result = hosts.lookup("MyServer", AddressFamily::Any).unwrap();
         assert!(result.is_some());
     }
 
@@ -401,7 +410,7 @@ fd00::10        myserver
     fn test_lookup_not_found() {
         let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
-        let result = hosts.lookup("nonexistent", AddressFamily::Any);
+        let result = hosts.lookup("nonexistent", AddressFamily::Any).unwrap();
         assert!(result.is_none());
     }
 
@@ -409,7 +418,7 @@ fd00::10        myserver
     fn test_reverse_lookup() {
         let hosts = Hosts::parse(SAMPLE_HOSTS).unwrap();
 
-        let result = hosts.reverse_lookup(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let result = hosts.reverse_lookup(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).unwrap();
         assert!(result.is_some());
         let result = result.unwrap();
         assert_eq!(result.canonical, "gateway");

@@ -200,7 +200,14 @@ fn query_dnsrec_record(
             return status;
         }
     };
-    let cached = channeldata.state.borrow().shared.cache.borrow_mut().get(&cache_key, Instant::now());
+    let cached = match channeldata.state.borrow().shared.cache.borrow_mut().get(&cache_key, Instant::now()) {
+        Ok(cached) => cached,
+        Err(e) => {
+            let status = e.code();
+            unsafe { callback(arg, status, 0, std::ptr::null_mut()) };
+            return status;
+        }
+    };
     if let Some(cached_buf) = cached {
         if let Ok(dnsrec) = crate::core::dns_record::parse_record(&cached_buf, 0).and_then(dns_record::record_into_raw) {
             unsafe { callback(arg, ARES_SUCCESS, 0, dnsrec) };
@@ -578,7 +585,14 @@ where
     }
     let cache_key = record_cache_key(rec);
     if let Some(key) = cache_key.as_ref() {
-        let cached = channeldata.state.borrow().shared.cache.borrow_mut().get(key, Instant::now());
+        let cached = channeldata
+            .state
+            .borrow()
+            .shared
+            .cache
+            .borrow_mut()
+            .get(key, Instant::now())
+            .map_err(|e| e.code())?;
         if let Some(buf) = cached {
             return Ok(Some(buf));
         }

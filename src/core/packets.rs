@@ -176,10 +176,13 @@ impl<'a> DnsLabel<'a> {
 
         Some(DnsLabel { name, offset })
     }
-    pub(crate) fn build_string(&self, main_buf: &[u8]) -> Option<String> {
+    pub(crate) fn build_string(
+        &self,
+        main_buf: &[u8],
+    ) -> Result<String, crate::core::AresError> {
         let mut result = String::new_in(crate::mem::allocator());
-        self.write_to(main_buf, &mut result).ok()?;
-        Some(result)
+        self.write_to(main_buf, &mut result)?;
+        Ok(result)
     }
 
     /// Render into caller-provided storage; traversing labels never allocates.
@@ -210,9 +213,12 @@ impl<'a> DnsLabel<'a> {
         self.write_to(packet, &mut out).map_err(|e| e.code())?;
         crate::mem::CString::from_string(out.as_str()).map_err(|e| e.code())
     }
-    /// `build_string` as a C string; None when the name has an embedded NUL.
-    pub(crate) fn build_cstring(&self, main_buf: &[u8]) -> Option<CString> {
-        CString::new(self.build_string(main_buf)?.as_bytes()).ok()
+    /// `build_string` as a C string; an embedded NUL is `ARES_EBADRESP`.
+    pub(crate) fn build_cstring(
+        &self,
+        main_buf: &[u8],
+    ) -> Result<CString, crate::core::AresError> {
+        CString::new(self.build_string(main_buf)?.as_bytes())
     }
 }
 
@@ -220,7 +226,7 @@ impl RRParser<'_> for CString {
     fn parse_rr(answer: &DnsAnswer<'_>) -> Option<CString> {
         let mut buf = SliceBuf::new(answer.data);
         let name = DnsLabel::parse(&mut buf)?;
-        name.build_cstring(answer.data)
+        name.build_cstring(answer.data).ok()
     }
 }
 

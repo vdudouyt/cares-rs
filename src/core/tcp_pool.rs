@@ -169,12 +169,11 @@ impl TcpPool {
     }
 
     #[must_use = "drop the evicted conns after releasing the pool borrow"]
-    pub fn clear(&mut self) -> Result<Vec<Rc<RefCell<TcpConn>>>, crate::mem::NoMemory> {
-        let mut out = Vec::with_capacity_in(self.conns.len(), crate::mem::allocator())?;
-        for (_, conn) in self.conns.drain() {
-            debug_assert!(out.push(conn).is_ok(), "capacity reserved for every conn");
-        }
-        Ok(out)
+    /// Take the whole pool without allocating an output vector. The caller
+    /// drops the returned map after releasing the pool borrow, so socket-close
+    /// callbacks run with no cell held.
+    pub(crate) fn take_all(&mut self) -> HashMap<ServerId, Rc<RefCell<TcpConn>>> {
+        std::mem::replace(&mut self.conns, crate::mem::hash_map())
     }
 
     /// Evict the conns of servers no longer in `keep` (a server-list change).

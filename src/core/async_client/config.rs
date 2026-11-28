@@ -696,7 +696,7 @@ mod tests {
         let store = |c: &AsyncClient| {
             c.shared.cache.borrow_mut().store_names(vec![key.name.clone_in(crate::mem::allocator()).unwrap()], &key, 60, &[0u8; 12], Instant::now()).unwrap()
         };
-        let cached = |c: &AsyncClient| c.shared.cache.borrow_mut().get(&key, Instant::now()).is_some();
+        let cached = |c: &AsyncClient| c.shared.cache.borrow_mut().get(&key, Instant::now()).unwrap().is_some();
 
         store(&client);
         client.set_servers(vec![spec(1)]).unwrap();
@@ -738,7 +738,7 @@ mod reinit_tests {
             &[0u8; 12],
             Instant::now(),
         ).unwrap();
-        assert!(client.shared.cache.borrow_mut().get(&key, Instant::now()).is_some());
+        assert!(client.shared.cache.borrow_mut().get(&key, Instant::now()).unwrap().is_some());
 
         client.reinit().expect("reinit");
 
@@ -752,7 +752,7 @@ mod reinit_tests {
         assert_eq!(client.config.options.timeout_ms, 1000);
         assert_eq!(client.lookups, "bf");
         assert!(!client.sortlist.is_empty());
-        assert!(client.shared.cache.borrow_mut().get(&key, Instant::now()).is_none());
+        assert!(client.shared.cache.borrow_mut().get(&key, Instant::now()).unwrap().is_none());
         let _ = std::fs::remove_file(path);
     }
 

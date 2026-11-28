@@ -51,47 +51,157 @@ pub fn qid_matches(resp: &[u8], writebuf: &[u8], is_tcp: bool) -> bool {
 /// reply reach response parsing, which reports it as `ARES_EBADRESP`: only a
 /// well-formed reply that answers a different question may be ignored.
 pub fn same_questions(resp: &[u8], query: &[u8], case_sensitive: bool) -> Option<bool> {
-    let reply_questions = questions(resp)?;
-    let query_questions = questions(query)?;
-    if reply_questions.len() != query_questions.len() {
-        return Some(false);
-    }
-    Some(reply_questions.iter().zip(&query_questions).all(|(reply, query)| {
-        reply.1 == query.1
-            && reply.2 == query.2
-            && if case_sensitive {
-                reply.0 == query.0
-            } else {
-                reply.0.eq_ignore_ascii_case(&query.0)
-            }
-    }))
-}
-
-/// Parse a message's question section (names follow compression, as RFC 1035
-/// allows). `None` when the header or any question is malformed.
-fn questions(buf: &[u8]) -> Option<Vec<(String, u16, u16)>> {
-    if buf.len() < 12 {
+    if resp.len() < 12 || query.len() < 12 {
         return None;
     }
-    let count = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-    // Each question needs a root label plus type/class (5 bytes), so a huge
-    // attacker-supplied count cannot reserve unbounded memory.
-    let mut out = Vec::with_capacity_in(count.min(buf.len() / 5), crate::mem::allocator()).ok()?;
-    let mut pos = 12usize;
-    for _ in 0..count {
-        let name = crate::core::dns_record::parse_dns_name(buf, &mut pos).ok()?;
-        let mut name_owned = String::new_in(crate::mem::allocator());
-        std::fmt::Write::write_fmt(&mut name_owned, format_args!("{name}")).ok()?;
-        let name = name_owned;
-        if pos + 4 > buf.len() {
+    let resp_count = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let query_count = u16::from_be_bytes([query[4], query[5]]) as usize;
+    let common = resp_count.min(query_count);
+    let mut resp_pos = 12usize;
+    let mut query_pos = 12usize;
+    let mut equal = resp_count == query_count;
+
+    for _ in 0..common {
+        let resp_name = resp_pos;
+        let query_name = query_pos;
+        resp_pos = skip_name(resp, resp_pos)?;
+        query_pos = skip_name(query, query_pos)?;
+        let resp_tail = resp.get(resp_pos..resp_pos + 4)?;
+        let query_tail = query.get(query_pos..query_pos + 4)?;
+        if !name_eq(resp, resp_name, query, query_name, case_sensitive)? {
+            equal = false;
+        }
+        if resp_tail != query_tail {
+            equal = false;
+        }
+        resp_pos += 4;
+        query_pos += 4;
+    }
+
+    // Validate any remaining questions even when the counts differ, so a
+    // malformed section still reports `None` like the old parser.
+    for _ in common..resp_count {
+        resp_pos = skip_name(resp, resp_pos)?;
+        resp.get(resp_pos..resp_pos + 4)?;
+        resp_pos += 4;
+    }
+    for _ in common..query_count {
+        query_pos = skip_name(query, query_pos)?;
+        query.get(query_pos..query_pos + 4)?;
+        query_pos += 4;
+    }
+    Some(equal)
+}
+
+/// Advance past one wire-format name, following only its first compression
+/// pointer (the target itself is validated by `name_eq` when needed).
+fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let mut labels = 0usize;
+    loop {
+        let len = *buf.get(pos)? as usize;
+        match len & 0xc0 {
+            0xc0 => {
+                let low = *buf.get(pos.checked_add(1)?)? as usize;
+                let target = ((len & 0x3f) << 8) | low;
+                let mut reader = NameReader::new(buf, target);
+                loop {
+                    match reader.next_label()? {
+                        Some(_) => {}
+                        None => return Some(pos.checked_add(2)?),
+                    }
+                }
+            }
+            0 => {
+                pos = pos.checked_add(1)?;
+                if len == 0 {
+                    return Some(pos);
+                }
+                if len > 63 {
+                    return None;
+                }
+                pos = pos.checked_add(len)?;
+                if pos > buf.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        labels += 1;
+        if labels > 255 {
             return None;
         }
-        let qtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-        let qclass = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]);
-        pos += 4;
-        out.push((name, qtype, qclass)).ok()?;
     }
-    Some(out)
+}
+
+/// A borrowed wire-name reader that follows compression pointers on demand.
+struct NameReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NameReader<'a> {
+    fn new(buf: &'a [u8], pos: usize) -> Self {
+        Self { buf, pos }
+    }
+
+    /// Returns `Some(None)` at the root label, `Some(Some(label))` for a label,
+    /// and `None` for malformed input. Pointer chains are bounded by the buffer
+    /// size so a compression loop cannot spin.
+    fn next_label(&mut self) -> Option<Option<&'a [u8]>> {
+        for _ in 0..self.buf.len().saturating_add(1) {
+            let len = *self.buf.get(self.pos)? as usize;
+            match len & 0xc0 {
+                0xc0 => {
+                    let low = *self.buf.get(self.pos.checked_add(1)?)? as usize;
+                    self.pos = ((len & 0x3f) << 8) | low;
+                }
+                0 => {
+                    self.pos += 1;
+                    if len == 0 {
+                        return Some(None);
+                    }
+                    if len > 63 {
+                        return None;
+                    }
+                    let end = self.pos.checked_add(len)?;
+                    let label = self.buf.get(self.pos..end)?;
+                    self.pos = end;
+                    return Some(Some(label));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+/// Allocation-free DNS name equality. Compression pointers are followed on
+/// either side; labels compare as raw bytes (ASCII case-folded when requested).
+fn name_eq(
+    a: &[u8],
+    a_pos: usize,
+    b: &[u8],
+    b_pos: usize,
+    case_sensitive: bool,
+) -> Option<bool> {
+    let mut a = NameReader::new(a, a_pos);
+    let mut b = NameReader::new(b, b_pos);
+    loop {
+        match (a.next_label()?, b.next_label()?) {
+            (None, None) => return Some(true),
+            (Some(a_label), Some(b_label)) => {
+                let matches = if case_sensitive {
+                    a_label == b_label
+                } else {
+                    a_label.eq_ignore_ascii_case(b_label)
+                };
+                if !matches {
+                    return Some(false);
+                }
+            }
+            _ => return Some(false),
+        }
+    }
 }
 
 /// RFC 6761: "localhost" or any name under ".localhost".
@@ -477,6 +587,24 @@ mod tests {
         // mismatch, or response parsing never gets to report EBADRESP.
         assert_eq!(same_questions(&[], &query, false), None);
         assert_eq!(same_questions(&[0xff; 12], &query, false), None);
+    }
+
+    #[test]
+    fn compressed_question_name_matches_wire_query() {
+        let query = message(&[("example.com", 1, 1), ("example.com", 1, 1)]);
+        let mut resp = crate::mem::vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        for label in "example.com".split('.') {
+            resp.push(label.len() as u8).unwrap();
+            resp.extend_from_slice(label.as_bytes()).unwrap();
+        }
+        resp.push(0).unwrap();
+        resp.extend_from_slice(&[0, 1, 0, 1]).unwrap();
+        resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]).unwrap();
+        assert_eq!(same_questions(&resp, &query, false), Some(true));
+
+        resp[13] = b'E';
+        assert_eq!(same_questions(&resp, &query, false), Some(true));
+        assert_eq!(same_questions(&resp, &query, true), Some(false));
     }
 
     #[test]

@@ -213,14 +213,14 @@ mod tests {
         let mut rd = Box::pin(a.readable());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(rd.as_mut().poll(&mut cx).is_pending());
-        r.set_ready_fds_with(|fd, w| fd == 11 && !w).unwrap();
+        r.set_ready_fds_with(|fd, w| fd == 11 && !w);
         assert!(a.readable_this_turn());
 
         let _ = a.read_datagram();
         assert_eq!(counting.reads.get(), 1);
         assert!(!a.readable_this_turn(), "a read consumes the report");
 
-        r.set_ready_fds_with(|_, _| false).unwrap();
+        r.set_ready_fds_with(|_, _| false);
         drop(rd);
         assert!(!a.readable_this_turn(), "readiness lasts one turn (C2)");
     }

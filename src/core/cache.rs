@@ -71,17 +71,23 @@ impl QueryCache {
         self.map.clear();
     }
 
-    pub fn get(&mut self, key: &CacheKey, now: Instant) -> Option<ByteBuf> {
+    pub fn get(
+        &mut self,
+        key: &CacheKey,
+        now: Instant,
+    ) -> Result<Option<ByteBuf>, crate::core::AresError> {
         if self.max_ttl == 0 {
-            return None;
+            return Ok(None);
         }
         match self.map.get(key) {
-            Some((buf, expires_at)) if now < *expires_at => Some(buf.clone_in(crate::mem::allocator()).ok()?),
+            Some((buf, expires_at)) if now < *expires_at => {
+                Ok(Some(buf.clone_in(crate::mem::allocator())?))
+            }
             Some(_) => {
                 self.map.remove(key);
-                None
+                Ok(None)
             }
-            None => None,
+            None => Ok(None),
         }
     }
 
@@ -138,23 +144,23 @@ mod tests {
         let now = Instant::now();
         let key = CacheKey::new("example.com", 1, ARES_CLASS_IN, 0, true, false).unwrap();
         cache.store_names(crate::mem::vec![crate::mem::string_from("example.com").unwrap()], &key, 60, b"reply", now).unwrap();
-        assert_eq!(cache.get(&key, now).as_ref().map(|v| v.as_slice()), Some(&b"reply"[..]));
+        assert_eq!(cache.get(&key, now).unwrap().as_ref().map(|v| v.as_slice()), Some(&b"reply"[..]));
 
         // CHAOS must not hit the IN entry.
         assert!(cache
-            .get(&CacheKey::new("example.com", 1, 3, 0, true, false).unwrap(), now)
+            .get(&CacheKey::new("example.com", 1, 3, 0, true, false).unwrap(), now).unwrap()
             .is_none());
         // NORECURSE must not hit the RD entry.
         assert!(cache
-            .get(&CacheKey::new("example.com", 1, ARES_CLASS_IN, 0, false, false).unwrap(), now)
+            .get(&CacheKey::new("example.com", 1, ARES_CLASS_IN, 0, false, false).unwrap(), now).unwrap()
             .is_none());
         // CD is part of upstream's key too.
         assert!(cache
-            .get(&CacheKey::new("example.com", 1, ARES_CLASS_IN, 0, true, true).unwrap(), now)
+            .get(&CacheKey::new("example.com", 1, ARES_CLASS_IN, 0, true, true).unwrap(), now).unwrap()
             .is_none());
         // A trailing dot is presentation-only.
         assert!(cache
-            .get(&CacheKey::new("example.com.", 1, ARES_CLASS_IN, 0, true, false).unwrap(), now)
+            .get(&CacheKey::new("example.com.", 1, ARES_CLASS_IN, 0, true, false).unwrap(), now).unwrap()
             .is_some());
     }
 }

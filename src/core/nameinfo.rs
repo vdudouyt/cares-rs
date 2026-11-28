@@ -59,7 +59,10 @@ pub(crate) fn assemble_nameinfo(
                 match CString::new(ip_str.as_bytes()) {
                     Ok(name) => {
                         let service = if want_service {
-                            get_service_string(&services, port, flags)
+                            match get_service_string(&services, port, flags) {
+                                Ok(service) => service,
+                                Err(err) => return NameinfoReply { status: err, node: None, service: None, timeouts: 0 },
+                            }
                         } else {
                             None
                         };
@@ -93,7 +96,10 @@ pub(crate) fn nameinfo_from_hostname(name: CString, port: u16, flags: i32, timeo
     }
 
     let service = if flags & ARES_NI_LOOKUPSERVICE != 0 {
-        get_service_string(&Services::default(), port, flags)
+        match get_service_string(&Services::default(), port, flags) {
+            Ok(service) => service,
+            Err(err) => return NameinfoReply { status: err, node: None, service: None, timeouts: 0 },
+        }
     } else {
         None
     };
@@ -121,16 +127,19 @@ pub(crate) fn format_ip_with_scope(
     Ok(out)
 }
 
-pub(crate) fn get_service_string(services: &Services, port: u16, flags: i32) -> Option<CString> {
+pub(crate) fn get_service_string(
+    services: &Services,
+    port: u16,
+    flags: i32,
+) -> Result<Option<CString>, AresError> {
     if port == 0 {
-        return None;
+        return Ok(None);
     }
 
-    // A numeric port string never contains NUL, so this is always `Some`.
-    let numeric = || {
+    let numeric = || -> Result<Option<CString>, AresError> {
         let mut value = String::new_in(crate::mem::allocator());
-        write!(value, "{port}").ok()?;
-        CString::new(value.as_bytes()).ok()
+        write!(value, "{port}").map_err(|_| AresError::from(crate::ffi::error::ARES_ENOMEM))?;
+        Ok(Some(CString::new(value.as_bytes())?))
     };
 
     if flags & ARES_NI_NUMERICSERV != 0 {
@@ -138,12 +147,14 @@ pub(crate) fn get_service_string(services: &Services, port: u16, flags: i32) -> 
     }
 
     let prefer_udp = (flags & ARES_NI_DGRAM) != 0;
-
-    // Fall back to numeric (also when a service name has an embedded NUL).
-    services
-        .lookup_any(port, prefer_udp)
-        .and_then(|name| CString::new(name.as_bytes()).ok())
-        .or_else(numeric)
+    let Some(name) = services.lookup_any(port, prefer_udp) else {
+        return numeric();
+    };
+    match CString::new(name.as_bytes()) {
+        Ok(service) => Ok(Some(service)),
+        Err(e) if e.code() == crate::ffi::error::ARES_ENOMEM => Err(e),
+        Err(_) => numeric(),
+    }
 }
 
 /// How a getaddrinfo service string resolves to a port.

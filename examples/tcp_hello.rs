@@ -119,7 +119,7 @@ fn drive(runtime: &Runtime, done: &Cell<bool>) -> io::Result<()> {
         }
         runtime.process(Instant::now(), |fd, writable| {
             ready.contains(&(fd, writable))
-        }).unwrap();
+        });
     }
     Ok(())
 }

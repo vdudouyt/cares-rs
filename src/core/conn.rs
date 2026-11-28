@@ -302,7 +302,7 @@ mod tests {
                 window *= 4;
                 continue;
             }
-            rt.process(None, |fd, w| fd == 42 && !w).unwrap();
+            rt.process(None, |fd, w| fd == 42 && !w);
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(r) => assert!(

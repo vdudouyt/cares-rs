@@ -236,13 +236,11 @@ impl UdpPool {
 
     /// Return every pooled conn for dropping after the pool borrow ends (a socket
     /// close callback fires on the last drop).
-    pub fn clear(&mut self) -> Result<Vec<Conn>, crate::mem::NoMemory> {
-        let total = self.conns.values().map(Vec::len).sum();
-        let mut retired = Vec::with_capacity_in(total, crate::mem::allocator())?;
-        for (_, mut list) in self.conns.drain() {
-            debug_assert!(retired.append(&mut list).is_ok(), "capacity reserved for every conn");
-        }
-        Ok(retired)
+    /// Take the whole pool without allocating an output vector. The caller
+    /// drops the returned map after releasing the pool borrow, so socket-close
+    /// callbacks run with no cell held.
+    pub(crate) fn take_all(&mut self) -> HashMap<ServerId, Vec<Conn>> {
+        std::mem::replace(&mut self.conns, crate::mem::hash_map())
     }
 
     /// Return the conns of servers no longer in `keep` (a server-list change),

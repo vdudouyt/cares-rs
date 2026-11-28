@@ -8,7 +8,7 @@ use crate::core::AresError;
 use crate::core::dns_record::{class_isvalid, rec_type_isvalid};
 use crate::ffi::dns_record::ARES_REC_TYPE_OPT;
 use crate::ffi::error::{
-    ARES_EBADRESP, ARES_EFORMERR, ARES_ENODATA, ARES_ENOTFOUND, ARES_ENOTIMP, ARES_EREFUSED,
+    ARES_EBADNAME, ARES_EBADRESP, ARES_EFORMERR, ARES_ENODATA, ARES_ENOTFOUND, ARES_ENOTIMP, ARES_EREFUSED,
     ARES_ESERVFAIL,
 };
 use crate::ffi::{
@@ -17,13 +17,18 @@ use crate::ffi::{
 
 /// Expand a compressed DNS name at `start`; returns the dotted name and the
 /// number of bytes the encoding occupies there.
-pub fn expand_name_at(full_buf: &[u8], start: usize) -> Option<(CString, usize)> {
-    let local_buf = &full_buf[start..];
+pub fn expand_name_at(
+    full_buf: &[u8],
+    start: usize,
+) -> Result<(CString, usize), AresError> {
+    let Some(local_buf) = full_buf.get(start..) else {
+        return Err(ARES_EBADNAME.into());
+    };
     let mut sbuf = SliceBuf::new(local_buf);
-    let label = DnsLabel::parse(&mut sbuf)?;
+    let label = DnsLabel::parse(&mut sbuf).ok_or(AresError::from(ARES_EBADNAME))?;
     let consumed = sbuf.pos;
     let name_str = label.build_string(full_buf)?;
-    CString::new(name_str.as_bytes()).ok().map(|c| (c, consumed))
+    Ok((CString::new(name_str.as_bytes())?, consumed))
 }
 
 /// Expand a length-prefixed character-string; a body with an embedded NUL is
@@ -157,9 +162,8 @@ impl<'a> ParsedResponse<'a> {
         // The echoed question name is untrusted and may contain any wire byte;
         // escape it before it reaches a NUL-terminated C string.
         let query_name = DnsLabel { name: self.query.name.clone(), offset: None }
-            .build_string(buf)
-            .ok_or(AresError::from(ARES_EBADRESP))?;
-        let mut name = CString::new(query_name.as_bytes()).map_err(|_| AresError::from(ARES_EBADRESP))?;
+            .build_string(buf)?;
+        let mut name = CString::new(query_name.as_bytes())?;
         let mut items: Vec<T> = Vec::with_capacity_in(self.answers.len(), crate::mem::allocator())?;
         let mut aliases = Vec::new_in(crate::mem::allocator());
         let mut cnames = Vec::new_in(crate::mem::allocator());
@@ -183,8 +187,8 @@ impl<'a> ParsedResponse<'a> {
             if answer.record_type == RECORD_TYPE_CNAME {
                 let mut cname_buf = SliceBuf::new(answer.data);
                 let alias_of = DnsLabel::parse(&mut cname_buf).ok_or(AresError::from(ARES_EBADRESP))?;
-                let alias_of = alias_of.build_cstring(buf).ok_or(AresError::from(ARES_EBADRESP))?;
-                let owner = answer.name.build_cstring(buf).ok_or(AresError::from(ARES_EBADRESP))?;
+                let alias_of = alias_of.build_cstring(buf)?;
+                let owner = answer.name.build_cstring(buf)?;
                 cnames.push(CnameEntry {
                     ttl: answer.ttl,
                     alias: Some(owner),
@@ -206,7 +210,7 @@ impl<'a> ParsedResponse<'a> {
             if answer.record_type == RECORD_TYPE_PTR || answer.record_type == RECORD_TYPE_NS {
                 let mut ptr_buf = SliceBuf::new(answer.data);
                 let alias_of = DnsLabel::parse(&mut ptr_buf).ok_or(AresError::from(ARES_EBADRESP))?;
-                let alias_of = alias_of.build_cstring(buf).ok_or(AresError::from(ARES_EBADRESP))?;
+                let alias_of = alias_of.build_cstring(buf)?;
                 aliases.push(alias_of.try_clone()?)?;
                 if answer.record_type == RECORD_TYPE_PTR { name = alias_of; }
                 continue;

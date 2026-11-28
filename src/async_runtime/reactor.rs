@@ -21,6 +21,10 @@ use futures_util::{select_biased, FutureExt};
 pub(crate) const READ: usize = 0;
 pub(crate) const WRITE: usize = 1;
 
+/// Maximum wakers moved out of the reactor per batch. The scratch vector is
+/// allocated once at reactor construction; process turns never allocate.
+const WAKE_BATCH: usize = 64;
+
 /// Minimal slab (stable keys, reused holes), as async-io uses the `slab` crate.
 pub(crate) struct Slab<T> {
     entries: Vec<SlabEntry<T>>,
@@ -90,6 +94,9 @@ struct Direction {
     tick: usize,
     wakers: Slab<Option<Waker>>,
     live: usize,
+    /// Process turn that fully drained this direction, so a waiter registered
+    /// from a wake callback waits for the next turn.
+    drained_turn: usize,
 }
 
 impl Direction {
@@ -143,16 +150,28 @@ impl Direction {
         (removed, had_waker && self.live == 0)
     }
 
-    /// Move every set waker into `out`. Returns whether the direction just went idle.
-    fn take_wakers(&mut self, out: &mut Vec<Waker>) -> Result<bool, crate::mem::NoMemory> {
+    /// Move wakers into `out` until it reaches capacity. Returns whether the
+    /// direction just went idle, and whether more wakers remain for a later
+    /// batch. This never allocates: `out` is the reactor's preallocated scratch.
+    fn take_wakers(&mut self, out: &mut Vec<Waker>) -> (bool, bool) {
         let was_waiting = self.has_waiters();
         for slot in self.wakers.iter_mut() {
+            if out.len() >= out.capacity() {
+                break;
+            }
             if let Some(w) = slot.take() {
-                out.push(w)?;
+                self.live = self.live.saturating_sub(1);
+                match out.push_within_capacity(w) {
+                    Ok(_) => {}
+                    Err(w) => {
+                        *slot = Some(w);
+                        self.live += 1;
+                        break;
+                    }
+                }
             }
         }
-        self.live = 0;
-        Ok(was_waiting)
+        (was_waiting && self.live == 0, self.live > 0)
     }
 }
 
@@ -221,6 +240,9 @@ pub(super) struct Reactor {
     tracking: Cell<bool>,
     dirty: RefCell<crate::mem::Vec<usize>>,
     removed: RefCell<crate::mem::Vec<(i32, u64)>>,
+    /// Reused waker batch for process turns. Fixed capacity: a turn never
+    /// allocates, and more wakers are handled in additional batches.
+    wake: RefCell<crate::mem::Vec<Waker>>,
     /// Receive scratch (grown to 64 KB on first use), lent out for one
     /// synchronous recv at a time — avoids zeroing 64 KB per call.
     scratch: Cell<ByteBuf>,
@@ -240,6 +262,7 @@ impl Reactor {
             tracking: Cell::new(false),
             dirty: RefCell::new(crate::mem::Vec::new_in(crate::mem::allocator())),
             removed: RefCell::new(crate::mem::Vec::new_in(crate::mem::allocator())),
+            wake: RefCell::new(Vec::with_capacity_in(WAKE_BATCH, crate::mem::allocator())?),
             scratch: Cell::new(Vec::new_in(crate::mem::allocator())),
         })
     }
@@ -375,40 +398,76 @@ impl Reactor {
         Ok(InterestChanges { removed, updates })
     }
 
+    /// Wake the wakers currently in the scratch batch, one at a time so no
+    /// reactor borrow is live while a callback can re-enter.
+    fn wake_scratch(&self) {
+        loop {
+            let waker = self.wake.borrow_mut().pop();
+            let Some(waker) = waker else { break };
+            waker.wake();
+        }
+    }
+
     /// Feed one turn of caller-reported fd readiness (async-io's `react`, minus
     /// the wait): directions with waiters whose `(fd, writable)` is `ready` get
     /// this turn's tick and are woken. Timers are advanced separately with
     /// [`advance_timers`](Self::advance_timers). Wakers fire after every borrow
     /// is released.
-    pub fn set_ready_fds_with(&self, ready: impl Fn(i32, bool) -> bool) -> Result<(), crate::mem::NoMemory> {
+    pub fn set_ready_fds_with(&self, ready: impl Fn(i32, bool) -> bool) {
         let tick = self.ticker.get().wrapping_add(1);
         self.ticker.set(tick);
-        let mut wake = Vec::new_in(crate::mem::allocator());
-        for source in self.sources.borrow().iter() {
-            let mut state = source.state.borrow_mut();
-            for (dir, d) in state.iter_mut().enumerate() {
-                if d.has_waiters() && ready(source.id.fd, dir == WRITE) {
+        let mut more = false;
+        {
+            let mut wake = self.wake.borrow_mut();
+            for source in self.sources.borrow().iter() {
+                let mut state = source.state.borrow_mut();
+                for (dir, d) in state.iter_mut().enumerate() {
+                    if d.tick == tick || !d.has_waiters() || !ready(source.id.fd, dir == WRITE) {
+                        continue;
+                    }
                     d.tick = tick;
-                    if d.take_wakers(&mut wake)? {
+                    let (idle, remaining) = d.take_wakers(&mut wake);
+                    more |= remaining;
+                    if idle {
+                        d.drained_turn = tick;
                         self.interest_changed(source);
                     }
                 }
             }
         }
-        for w in wake {
-            w.wake();
+        self.wake_scratch();
+        while more {
+            more = false;
+            {
+                let mut wake = self.wake.borrow_mut();
+                for source in self.sources.borrow().iter() {
+                    let mut state = source.state.borrow_mut();
+                    for d in state.iter_mut() {
+                        if d.tick != tick || d.drained_turn == tick || !d.has_waiters() {
+                            continue;
+                        }
+                        let (idle, remaining) = d.take_wakers(&mut wake);
+                        more |= remaining;
+                        if idle {
+                            d.drained_turn = tick;
+                            self.interest_changed(source);
+                        }
+                    }
+                }
+            }
+            self.wake_scratch();
         }
-        Ok(())
     }
 
     /// [`set_ready_fds_with`](Self::set_ready_fds_with) for a host that already knows *which* fds are
     /// ready (the event thread): each `(fd, readable, writable)` finds its source
     /// through the fd index, so a turn costs O(ready fds), not O(sources).
-    pub fn set_ready_fds(&self, events: impl IntoIterator<Item = (i32, bool, bool)>) -> Result<(), crate::mem::NoMemory> {
+    pub fn set_ready_fds(&self, events: impl IntoIterator<Item = (i32, bool, bool)>) {
         let tick = self.ticker.get().wrapping_add(1);
         self.ticker.set(tick);
-        let mut wake = Vec::new_in(crate::mem::allocator());
+        let mut more = false;
         {
+            let mut wake = self.wake.borrow_mut();
             let by_fd = self.by_fd.borrow();
             let sources = self.sources.borrow();
             for (fd, readable, writable) in events {
@@ -417,20 +476,42 @@ impl Reactor {
                     let mut state = source.state.borrow_mut();
                     for (dir, hit) in [(READ, readable), (WRITE, writable)] {
                         let Some(d) = state.get_mut(dir) else { continue };
-                        if hit && d.has_waiters() {
-                            d.tick = tick;
-                            if d.take_wakers(&mut wake)? {
-                                self.interest_changed(source);
-                            }
+                        if !hit || d.tick == tick || !d.has_waiters() {
+                            continue;
+                        }
+                        d.tick = tick;
+                        let (idle, remaining) = d.take_wakers(&mut wake);
+                        more |= remaining;
+                        if idle {
+                            d.drained_turn = tick;
+                            self.interest_changed(source);
                         }
                     }
                 }
             }
         }
-        for w in wake {
-            w.wake();
+        self.wake_scratch();
+        while more {
+            more = false;
+            {
+                let mut wake = self.wake.borrow_mut();
+                for source in self.sources.borrow().iter() {
+                    let mut state = source.state.borrow_mut();
+                    for d in state.iter_mut() {
+                        if d.tick != tick || d.drained_turn == tick || !d.has_waiters() {
+                            continue;
+                        }
+                        let (idle, remaining) = d.take_wakers(&mut wake);
+                        more |= remaining;
+                        if idle {
+                            d.drained_turn = tick;
+                            self.interest_changed(source);
+                        }
+                    }
+                }
+            }
+            self.wake_scratch();
         }
-        Ok(())
     }
 
     /// Wake every timer whose deadline is at or before `now`, removing it from
@@ -645,11 +726,11 @@ mod tests {
         assert_eq!(r.interests().unwrap(), vec![(7, false)]);
 
         // Write readiness does not complete a read waiter (C3).
-        r.set_ready_fds_with(|fd, wr| fd == 7 && wr).unwrap();
+        r.set_ready_fds_with(|fd, wr| fd == 7 && wr);
         assert_eq!(count.0.load(Ordering::SeqCst), 0);
         assert!(poll(&mut rd, &w).is_pending());
 
-        r.set_ready_fds_with(|fd, wr| fd == 7 && !wr).unwrap();
+        r.set_ready_fds_with(|fd, wr| fd == 7 && !wr);
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         assert!(poll(&mut rd, &w).is_ready());
         assert!(r.interests().unwrap().is_empty());
@@ -662,7 +743,7 @@ mod tests {
         let (_c, w) = counter();
         let mut first = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut first, &w).is_pending());
-        r.set_ready_fds_with(|_, wr| !wr).unwrap();
+        r.set_ready_fds_with(|_, wr| !wr);
         // A waiter registered after this turn's event must not see it (C2).
         let mut late = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut late, &w).is_pending());
@@ -696,12 +777,27 @@ mod tests {
         let mut t = Box::pin(Timer::at(&r, when));
         assert!(poll(&mut t, &w).is_pending());
         let later = when + Duration::from_millis(5);
-        r.set_ready_fds_with(|_, _| false).unwrap();
+        r.set_ready_fds_with(|_, _| false);
         assert_eq!(count.0.load(Ordering::SeqCst), 0);
-        r.set_ready_fds_with(|_, _| false).unwrap();
+        r.set_ready_fds_with(|_, _| false);
         r.advance_timers(later);
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
         assert!(r.next_deadline().is_none());
+    }
+
+    #[test]
+    fn wake_batches_do_not_lose_waiters() {
+        let r = Reactor::new().unwrap();
+        let src = r.insert_io(4).unwrap();
+        let (count, w) = counter();
+        let mut waiters: Vec<_> = crate::mem::collect_vec(
+            (0..(super::WAKE_BATCH + 40)).map(|_| Box::pin(Ready::new(r.clone(), src, READ))),
+        ).unwrap();
+        for waiter in &mut waiters {
+            assert!(poll(waiter, &w).is_pending());
+        }
+        r.set_ready_fds([(4, true, false)]);
+        assert_eq!(count.0.load(Ordering::SeqCst), waiters.len());
     }
 
     #[test]
@@ -715,7 +811,7 @@ mod tests {
         assert!(poll(&mut a, &wa).is_pending());
         assert!(poll(&mut b, &wb).is_pending());
         assert_eq!(r.interests().unwrap(), vec![(4, false)]);
-        r.set_ready_fds_with(|_, _| true).unwrap();
+        r.set_ready_fds_with(|_, _| true);
         assert_eq!(ca.0.load(Ordering::SeqCst) + cb.0.load(Ordering::SeqCst), 2);
     }
 
@@ -741,11 +837,11 @@ mod tests {
         assert!(poll(&mut ra, &wa).is_pending());
         assert!(poll(&mut rb, &wb).is_pending());
 
-        r.set_ready_fds([(5, false, true)]).unwrap(); // write only: a read waiter stays
-        r.set_ready_fds([(99, true, true)]).unwrap(); // unknown fd
+        r.set_ready_fds([(5, false, true)]); // write only: a read waiter stays
+        r.set_ready_fds([(99, true, true)]); // unknown fd
         assert_eq!((ca.0.load(Ordering::SeqCst), cb.0.load(Ordering::SeqCst)), (0, 0));
 
-        r.set_ready_fds([(6, true, false)]).unwrap();
+        r.set_ready_fds([(6, true, false)]);
         assert_eq!((ca.0.load(Ordering::SeqCst), cb.0.load(Ordering::SeqCst)), (0, 1));
         assert!(poll(&mut rb, &wb).is_ready());
         assert!(poll(&mut ra, &wa).is_pending());
@@ -781,7 +877,7 @@ mod tests {
         assert!(r.take_interest_changes().unwrap().updates.is_empty(), "drained");
 
         // Off and on again inside one turn: the same interest, reported once.
-        r.set_ready_fds([(8, true, false)]).unwrap();
+        r.set_ready_fds([(8, true, false)]);
         assert!(poll(&mut rd, &w).is_ready());
         let mut again = Box::pin(Ready::new(r.clone(), src, READ));
         assert!(poll(&mut again, &w).is_pending());
@@ -844,7 +940,7 @@ mod tests {
         assert!(changes.removed.is_empty());
         assert!(changes.updates.is_empty());
 
-        r.set_ready_fds([(4, true, false)]).unwrap();
+        r.set_ready_fds([(4, true, false)]);
         assert!(poll(&mut waiter, &waker).is_ready());
     }
 
@@ -867,7 +963,7 @@ mod tests {
         let events: Vec<(i32, bool, bool)> = crate::mem::collect_vec((0..ready_fds).map(|fd| (fd, true, false))).unwrap();
 
         let started = Instant::now();
-        r.set_ready_fds_with(|fd, wr| !wr && events.iter().any(|e| e.0 == fd)).unwrap();
+        r.set_ready_fds_with(|fd, wr| !wr && events.iter().any(|e| e.0 == fd));
         let scanning = started.elapsed();
         drop(held);
 
@@ -880,7 +976,7 @@ mod tests {
             })).unwrap();
         let events: Vec<(i32, bool, bool)> = crate::mem::collect_vec((0..ready_fds).map(|fd| (100_000 + fd, true, false))).unwrap();
         let started = Instant::now();
-        r.set_ready_fds(events).unwrap();
+        r.set_ready_fds(events);
         let indexed = started.elapsed();
         drop(held);
         println!("{sources} sources, {ready_fds} ready: set_ready_fds_with {scanning:?}, set_ready_fds {indexed:?}");
@@ -1002,7 +1098,7 @@ mod tests {
                     6 => {
                         let events: Vec<(i32, bool, bool)> =
                             crate::mem::collect_vec((0..1 + rng.next(3)).map(|_| (rng.next(6) as i32, rng.next(2) == 0, rng.next(2) == 0))).unwrap();
-                        r.set_ready_fds(events).unwrap();
+                        r.set_ready_fds(events);
                     }
                     7 if !live.is_empty() => {
                         let n = rng.next(live.len());

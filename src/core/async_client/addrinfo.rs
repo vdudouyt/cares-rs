@@ -49,7 +49,11 @@ impl AsyncClient {
         for ch in order.into_iter() {
             match ch {
                 'f' => {
-                    if let Some(lookup) = self.hostsfile().and_then(|h| h.lookup(&hostname, filter)) {
+                    let hosts_lookup = match self.hostsfile() {
+                        Some(hosts) => hosts.lookup(&hostname, filter)?,
+                        None => None,
+                    };
+                    if let Some(lookup) = hosts_lookup {
                         if !lookup.addrs.is_empty() {
                             return Ok(self.finalize_hostent(Hostent::from_lookup(lookup)?));
                         }
@@ -97,7 +101,7 @@ impl AsyncClient {
                         self.recursion_desired(),
                         false,
                     )?;
-                    let cached = self.shared.cache.borrow_mut().get(&cache_key, Instant::now());
+                    let cached = self.shared.cache.borrow_mut().get(&cache_key, Instant::now())?;
                     if let Some(cached) = cached {
                         if let Ok(rrs) = addr_reply(&cached, cache_rtype, ReplyRequire::Items) {
                             return Ok(self.finalize_hostent(Hostent::from_parsed(rrs, cache_family)?));
@@ -364,7 +368,7 @@ impl AsyncClient {
             match ch {
                 'f' => {
                     // Hosts file, honouring ARES_AI_ENVHOSTS when requested.
-                    if let Some(lookup) = self.hosts_lookup(hostname, family_filter, env_hosts) {
+                    if let Some(lookup) = self.hosts_lookup(hostname, family_filter, env_hosts)? {
                         if !lookup.addrs.is_empty() {
                             let mut records: Vec<AddrRecord> = crate::mem::collect_vec(
                                 lookup.addrs.iter().map(|&ip| AddrRecord { ip, ttl: 0 }),
