@@ -41,7 +41,7 @@ impl AddrTTL for ares_addr6ttl {
     }
 }
 
-pub use crate::core::response::{ParsedRRs, ParsedResponse};
+pub(crate) use crate::core::response::{ParsedRRs, ParsedResponse};
 use crate::core::hostent::{addrttl_fill, Hostent};
 use crate::core::async_client::build_query;
 use crate::core::response::{
@@ -51,21 +51,21 @@ use crate::ffi::convert::malloc_bytes;
 
 /// Build the C hostent graph from a core blueprint; all policy decisions were made in core.
 pub(crate) unsafe fn build_hostent(bp: Hostent) -> *mut libc::hostent {
-    let mut addrlist: Vec<*mut i8> = Vec::new();
+    let mut addrlist: crate::mem::Vec<*mut i8> = crate::mem::Vec::new();
     if bp.raw_addrs.is_empty() {
         addrlist.extend(bp.addrs.iter().map(|ip| {
-            let raw: Box<[u8]> = match ip {
-                IpAddr::V4(v4) => Box::new(v4.octets()),
-                IpAddr::V6(v6) => Box::new(v6.octets()),
+            let raw = match ip {
+                IpAddr::V4(v4) => crate::mem::ByteBuf::from(v4.octets()),
+                IpAddr::V6(v6) => crate::mem::ByteBuf::from(v6.octets()),
             };
-            Box::into_raw(raw) as *mut i8
+            crate::mem::into_raw(raw.into_boxed_slice()) as *mut i8
         }));
     } else {
         // Explicit raw addresses already have exactly `h_length` bytes;
         // `ares_free_hostent` reconstructs the same slice length.
-        addrlist.extend(bp.raw_addrs.into_iter().map(|raw| Box::into_raw(raw) as *mut i8));
+        addrlist.extend(bp.raw_addrs.into_iter().map(|raw| crate::mem::into_raw(raw) as *mut i8));
     }
-    let aliases: Vec<*mut i8> = bp.aliases.into_iter().map(|c| c.into_raw()).collect();
+    let aliases: crate::mem::Vec<*mut i8> = bp.aliases.into_iter().map(|c| c.into_raw()).collect();
     let hostent = libc::hostent {
         h_name: bp.name.into_raw(),
         h_aliases: unsafe { cnullterminated::from_vec(aliases) },
@@ -73,7 +73,7 @@ pub(crate) unsafe fn build_hostent(bp: Hostent) -> *mut libc::hostent {
         h_length: bp.length as c_int,
         h_addr_list: unsafe { cnullterminated::from_vec(addrlist) },
     };
-    Box::into_raw(Box::new(hostent))
+    crate::mem::into_raw(crate::mem::boxed_infallible(hostent))
 }
 
 
@@ -81,7 +81,7 @@ pub(crate) unsafe fn build_hostent(bp: Hostent) -> *mut libc::hostent {
 /// `abuf` must point to `alen` readable bytes and `out` must be a valid, writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn ares_parse_mx_reply(abuf: *const u8, alen: c_int, out: *mut *mut AresMxReply) -> c_int {
-    unsafe { parse_to_clinkedlist::<AresMxReply>(abuf, alen, out, RECORD_TYPE_MX) }
+    unsafe { parse_to_clinkedlist::<MxReply<'_>, AresMxReply>(abuf, alen, out, RECORD_TYPE_MX) }
 }
 
 fn checked_slice<'a>(abuf: *const u8, alen: c_int) -> Option<&'a [u8]> {
@@ -102,47 +102,31 @@ fn txt_reply_from_buf(buf: &[u8], ext: bool) -> Result<*mut c_void, c_int> {
             && rr.rtype() == crate::ffi::dns_record::ARES_REC_TYPE_TXT as u32
     };
     if ext {
-        let mut nodes = Vec::new();
-        for rr in rec.answers.iter().map(|rr| rr.as_ref()).filter(|rr| is_txt(rr)) {
+        let mut nodes = clinkedlist::ReplyList::new();
+        for rr in rec.answers.iter().filter(|rr| is_txt(rr)) {
             let count = rr.abin_count(crate::ffi::dns_record::ARES_RR_TXT_DATA);
             for idx in 0..count {
                 if let Some(data) =
                     rr.abin_at(crate::ffi::dns_record::ARES_RR_TXT_DATA, idx)
                 {
-                    nodes.push(txt_ext_node(data, idx == 0));
+                    nodes.push(txt_ext_node(data, idx == 0)?)?;
                 }
             }
         }
-        let Some(reply) = clinkedlist::chain_nodes(nodes) else {
-            return Ok(std::ptr::null_mut());
-        };
-        let aresdata: AresData<AresTxtReplyExt> =
-            AresData { data_type: AresTxtReplyExt::datatype(), data: reply };
-        let aresdata = Box::into_raw(Box::new(aresdata));
-        Ok((aresdata as *mut u8)
-            .wrapping_add(std::mem::offset_of!(AresData<AresTxtReplyExt>, data))
-            as *mut c_void)
+        Ok(nodes.into_raw().cast())
     } else {
-        let mut nodes = Vec::new();
-        for rr in rec.answers.iter().map(|rr| rr.as_ref()).filter(|rr| is_txt(rr)) {
+        let mut nodes = clinkedlist::ReplyList::new();
+        for rr in rec.answers.iter().filter(|rr| is_txt(rr)) {
             let count = rr.abin_count(crate::ffi::dns_record::ARES_RR_TXT_DATA);
             for idx in 0..count {
                 if let Some(data) =
                     rr.abin_at(crate::ffi::dns_record::ARES_RR_TXT_DATA, idx)
                 {
-                    nodes.push(txt_reply_node(data));
+                    nodes.push(txt_reply_node(data)?)?;
                 }
             }
         }
-        let Some(reply) = clinkedlist::chain_nodes(nodes) else {
-            return Ok(std::ptr::null_mut());
-        };
-        let aresdata: AresData<AresTxtReply> =
-            AresData { data_type: AresTxtReply::datatype(), data: reply };
-        let aresdata = Box::into_raw(Box::new(aresdata));
-        Ok((aresdata as *mut u8)
-            .wrapping_add(std::mem::offset_of!(AresData<AresTxtReply>, data))
-            as *mut c_void)
+        Ok(nodes.into_raw().cast())
     }
 }
 
@@ -180,155 +164,137 @@ pub unsafe extern "C" fn ares_parse_txt_reply_ext(abuf: *const u8, alen: c_int, 
     txt_reply_entry(abuf, alen, true, out as *mut *mut c_void)
 }
 
-pub(crate) unsafe fn parse_to_vec<'a, T1, T2>(buf: &'a [u8], expected_record_type: u16) -> Result<Vec<T2>, c_int>
+unsafe fn parse_to_singleptr<'a, T1, T2>(abuf: *const u8, alen: c_int, out: *mut *mut T2, expected_record_type: u16) -> c_int
+where T1: RRParser<'a> + IntoAresData<T2>, T2: DataType
+{
+    let build = || {
+        if abuf.is_null() || alen < 0 {
+            return Err(ARES_EBADRESP);
+        }
+        let buf: &'a [u8] = unsafe { std::slice::from_raw_parts(abuf, alen as usize) };
+        single_reply::<T1, T2>(buf, expected_record_type)
+    };
+    unsafe { ares_fn_wrapper(out, build) }
+}
+
+fn single_reply<'a, T1, T2>(buf: &'a [u8], expected_record_type: u16) -> Result<*mut T2, c_int>
 where T1: RRParser<'a> + IntoAresData<T2>, T2: DataType
 {
     let res = ParsedResponse::from_buf(buf).map_err(|e| e.code())?;
-    let parsed_rrs = res.process_answers::<T1>(buf, expected_record_type).map_err(|e| e.code())?;
-    parsed_rrs.items.into_iter().map(|x| x.into_ares_data(buf)).collect::<Option<Vec<_>>>().ok_or(ARES_EBADRESP)
+    res.validate_names(buf)?;
+    let mut reply = None;
+    for answer in res.answers {
+        if answer.class != dns_record::ARES_CLASS_IN || answer.record_type != expected_record_type { continue; }
+        if let Some(parsed) = T1::parse_rr(&answer) {
+            if reply.is_some() { return Err(ARES_EBADRESP); }
+            reply = Some(parsed.into_ares_data(buf)?);
+        }
+    }
+    let reply = reply.ok_or(ARES_ENODATA)?;
+    let aresdata: AresData<T2> = AresData { data_type: T2::datatype(), data: reply };
+    let aresdata = crate::mem::into_raw(crate::mem::boxed(aresdata)?);
+    // SAFETY: `aresdata` is the live, uniquely owned box just leaked above.
+    unsafe { Ok(&mut (*aresdata).data as *mut _) }
 }
 
-pub(crate) unsafe fn parse_to_singleptr<T2>(abuf: *const u8, alen: c_int, out: *mut *mut T2, expected_record_type: u16) -> c_int
-where T2: DataType, for<'a> T2: FromParsedBuf<'a, T2>
-{
+unsafe fn parse_to_clinkedlist<'a, T1, T2>(abuf: *const u8, alen: c_int, out: *mut *mut T2, expected_record_type: u16) -> c_int
+where T1: RRParser<'a> + IntoAresData<T2>, T2: CLinkedList + DataType {
     let build = || {
         if abuf.is_null() || alen < 0 {
             return Err(ARES_EBADRESP);
         }
-        let buf = unsafe { std::slice::from_raw_parts(abuf, alen as usize) };
-        let aresreplies = T2::parse_buf_to_vec(buf, expected_record_type)?;
-        if aresreplies.len() > 1 {
-            return Err(ARES_EBADRESP);
-        }
-        let reply = aresreplies.into_iter().next().ok_or(ARES_ENODATA)?;
-        let aresdata: AresData<T2> = AresData { data_type: T2::datatype(), data: reply };
-        let aresdata = Box::into_raw(Box::new(aresdata));
-        unsafe { Ok(&mut (*aresdata).data as *mut _) }
+        let buf: &'a [u8] = unsafe { std::slice::from_raw_parts(abuf, alen as usize) };
+        linkedlist_reply::<T1, T2>(buf, expected_record_type)
     };
     unsafe { ares_fn_wrapper(out, build) }
 }
 
-/// Bridge lifetime-carrying parsed types to the non-lifetime output type (avoids HRTB issues).
-pub(crate) trait FromParsedBuf<'a, T2> {
-    fn parse_buf_to_vec(buf: &'a [u8], expected_record_type: u16) -> Result<Vec<T2>, c_int>;
-    fn parse_buf_to_clinkedlist_parts(buf: &'a [u8], expected_record_type: u16) -> Result<(Vec<T2>, usize), c_int>;
-}
-
-macro_rules! impl_from_parsed_buf {
-    ($t1:ty, $t2:ty) => {
-        impl<'a> FromParsedBuf<'a, $t2> for $t2 {
-            fn parse_buf_to_vec(buf: &'a [u8], expected_record_type: u16) -> Result<Vec<$t2>, c_int> {
-                unsafe { parse_to_vec::<$t1, $t2>(buf, expected_record_type) }
-            }
-            fn parse_buf_to_clinkedlist_parts(buf: &'a [u8], expected_record_type: u16) -> Result<(Vec<$t2>, usize), c_int> {
-                let res = ParsedResponse::from_buf(buf).map_err(|e| e.code())?;
-                let parsed_rrs = res.process_answers::<$t1>(buf, expected_record_type).map_err(|e| e.code())?;
-                let success = parsed_rrs.success;
-                let aresreplies = parsed_rrs.items.into_iter().map(|x| x.into_ares_data(buf)).collect::<Option<Vec<_>>>().ok_or(ARES_EBADRESP)?;
-                Ok((aresreplies, success))
-            }
+fn linkedlist_reply<'a, T1, T2>(buf: &'a [u8], expected_record_type: u16) -> Result<*mut T2, c_int>
+where T1: RRParser<'a> + IntoAresData<T2>, T2: CLinkedList + DataType {
+    let res = ParsedResponse::from_buf(buf).map_err(|e| e.code())?;
+    res.validate_names(buf)?;
+    let mut list = clinkedlist::ReplyList::new();
+    let mut success = 0;
+    for answer in res.answers {
+        if answer.class != dns_record::ARES_CLASS_IN { continue; }
+        if answer.record_type != expected_record_type {
+            success += 1;
+        } else if let Some(parsed) = T1::parse_rr(&answer) {
+            list.push(parsed.into_ares_data(buf)?)?;
+            success += 1;
         }
-    };
-}
-
-impl_from_parsed_buf!(MxReply<'a>, AresMxReply);
-impl_from_parsed_buf!(CaaReply<'a>, AresCaaReply);
-impl_from_parsed_buf!(TxtReply<'a>, AresTxtReply);
-impl_from_parsed_buf!(NaptrReply<'a>, AresNaptrReply);
-impl_from_parsed_buf!(SoaReply<'a>, AresSoaReply);
-impl_from_parsed_buf!(SrvReply<'a>, AresSrvReply);
-impl_from_parsed_buf!(UriReply<'a>, AresUriReply);
-
-pub(crate) unsafe fn parse_to_clinkedlist<T2>(abuf: *const u8, alen: c_int, out: *mut *mut T2, expected_record_type: u16) -> c_int
-where T2: CLinkedList + DataType, for<'a> T2: FromParsedBuf<'a, T2> {
-    let build = || {
-        if abuf.is_null() || alen < 0 {
-            return Err(ARES_EBADRESP);
-        }
-        let buf = unsafe { std::slice::from_raw_parts(abuf, alen as usize) };
-        let (aresreplies, success) = T2::parse_buf_to_clinkedlist_parts(buf, expected_record_type)?;
-        // No records of the requested type. Upstream returns ARES_SUCCESS with
-        // a NULL out-list when the answer section has other record types (and
-        // ENODATA when there are no answers at all). Callers such as Node test
-        // `*out` on success, so it must be written.
-        let reply = match clinkedlist::chain_nodes(aresreplies) {
-            Some(reply) => reply,
-            None => {
-                let status = empty_chain_status(success);
-                if status.code() == ARES_SUCCESS {
-                    return Ok(std::ptr::null_mut());
-                }
-                return Err(status.code());
-            }
-        };
-
-        let aresdata: AresData<T2> = AresData { data_type: T2::datatype(), data: reply };
-        let aresdata = Box::into_raw(Box::new(aresdata));
-        unsafe { Ok(&mut (*aresdata).data as *mut _) }
-    };
-    unsafe { ares_fn_wrapper(out, build) }
+    }
+    if list.is_empty() && success == 0 { return Err(empty_chain_status(success).code()); }
+    Ok(list.into_raw())
 }
 
 /// # Safety
 /// `abuf` must point to `alen` readable bytes and `out` must be a valid, writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn ares_parse_caa_reply(abuf: *const u8, alen: c_int, out: *mut *mut AresCaaReply) -> c_int {
-    unsafe { parse_to_clinkedlist::<AresCaaReply>(abuf, alen, out, RECORD_TYPE_CAA) }
+    unsafe { parse_to_clinkedlist::<CaaReply<'_>, AresCaaReply>(abuf, alen, out, RECORD_TYPE_CAA) }
 }
 
 /// # Safety
 /// `abuf` must point to `alen` readable bytes and `out` must be a valid, writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn ares_parse_naptr_reply(abuf: *const u8, alen: c_int, out: *mut *mut AresNaptrReply) -> c_int {
-    unsafe { parse_to_clinkedlist::<AresNaptrReply>(abuf, alen, out, RECORD_TYPE_NAPTR) }
+    unsafe { parse_to_clinkedlist::<NaptrReply<'_>, AresNaptrReply>(abuf, alen, out, RECORD_TYPE_NAPTR) }
 }
 
 /// # Safety
 /// `abuf` must point to `alen` readable bytes and `out` must be a valid, writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn ares_parse_srv_reply(abuf: *const u8, alen: c_int, out: *mut *mut AresSrvReply) -> c_int {
-    unsafe { parse_to_clinkedlist::<AresSrvReply>(abuf, alen, out, RECORD_TYPE_SRV) }
+    unsafe { parse_to_clinkedlist::<SrvReply<'_>, AresSrvReply>(abuf, alen, out, RECORD_TYPE_SRV) }
 }
 
 /// # Safety
 /// `abuf` must point to `alen` readable bytes and `out` must be a valid, writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn ares_parse_uri_reply(abuf: *const u8, alen: c_int, out: *mut *mut AresUriReply) -> c_int {
-    unsafe { parse_to_clinkedlist::<AresUriReply>(abuf, alen, out, RECORD_TYPE_URI) }
+    unsafe { parse_to_clinkedlist::<UriReply<'_>, AresUriReply>(abuf, alen, out, RECORD_TYPE_URI) }
 }
 
 /// # Safety
 /// `abuf` must point to `alen` readable bytes and `out` must be a valid, writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn ares_parse_ns_reply(abuf: *const u8, alen: c_int, out: *mut *mut libc::hostent) -> c_int {
-    let try_parse = || -> Result<ParsedRRs<AddrRecord>, c_int> {
-        if abuf.is_null() || alen < 0 {
-            return Err(ARES_EBADRESP);
-        }
+    let parsed = if abuf.is_null() || alen < 0 {
+        Err(ARES_EBADRESP)
+    } else {
+        // SAFETY: the caller guarantees `abuf` readable for `alen` bytes.
         let buf = unsafe { std::slice::from_raw_parts(abuf, alen as usize) };
-        addr_reply(buf, RECORD_TYPE_NS, ReplyRequire::ItemsOrAliases).map_err(|e| e.code())
+        ns_reply(buf)
     };
-    match try_parse() {
-        Ok(res) => {
+    match parsed {
+        Ok(hostent) => {
             if !out.is_null() {
-                // Upstream reports an IPv4-shaped hostent with no addresses for
-                // NS replies, even though NS answers carry no address data.
-                unsafe {
-                    *out = build_hostent(Hostent::from_parsed_explicit(
-                        res,
-                        libc::AF_INET,
-                        std::mem::size_of::<libc::in_addr>(),
-                        None,
-                    ));
-                }
+                // SAFETY: `out` is a valid writable pointer by contract.
+                unsafe { *out = build_hostent(hostent) };
             }
             ARES_SUCCESS
         }
         Err(err) => {
-            if !out.is_null() { unsafe { *out = std::ptr::null_mut(); } }
+            if !out.is_null() {
+                // SAFETY: `out` is a valid writable pointer by contract.
+                unsafe { *out = std::ptr::null_mut() };
+            }
             err
         }
     }
+}
+
+fn ns_reply(buf: &[u8]) -> Result<Hostent, c_int> {
+    let res = addr_reply(buf, RECORD_TYPE_NS, ReplyRequire::ItemsOrAliases).map_err(|e| e.code())?;
+    // Upstream reports an IPv4-shaped hostent with no addresses for NS
+    // replies, even though NS answers carry no address data.
+    Ok(Hostent::from_parsed_explicit(
+        res,
+        libc::AF_INET,
+        std::mem::size_of::<libc::in_addr>(),
+        None,
+    ))
 }
 
 pub(crate) unsafe fn parse_to_hostent<T: AddrTTL>(expected_record_type: u16, abuf: *const u8, alen: c_int, out: *mut *mut libc::hostent, out_addrttls: *mut T, out_naddrttls: *mut c_int, family: c_int) -> c_int {
@@ -412,7 +378,7 @@ pub unsafe extern "C" fn ares_parse_ptr_reply(abuf: *const u8, alen: c_int, addr
 /// `abuf` must point to `alen` readable bytes and `out` must be a valid, writable pointer.
 #[no_mangle]
 pub unsafe extern "C" fn ares_parse_soa_reply(abuf: *const u8, alen: c_int, out: *mut *mut AresSoaReply) -> c_int {
-    soa_status(unsafe { parse_to_singleptr::<AresSoaReply>(abuf, alen, out, RECORD_TYPE_SOA) }.into()).code()
+    soa_status(unsafe { parse_to_singleptr::<SoaReply<'_>, AresSoaReply>(abuf, alen, out, RECORD_TYPE_SOA) }.into()).code()
 }
 
 /// # Safety
@@ -426,9 +392,9 @@ pub unsafe extern "C" fn ares_free_hostent(hostent: *mut libc::hostent) {
 /// `s` must be NULL or a pointer previously returned by this library.
 #[no_mangle]
 pub unsafe extern "C" fn ares_free_string(s: *mut libc::c_void) {
-    // All caller-facing buffers are `libc::malloc`'d, so free with `libc::free`.
+    // Paired with the callback-backed buffer helpers in convert.rs.
     if !s.is_null() {
-        unsafe { libc::free(s) };
+        unsafe { crate::mem::free(s) };
     }
 }
 
@@ -515,23 +481,27 @@ pub unsafe extern "C" fn ares_inet_ntop(af: c_int, src: *const c_void, dst: *mut
     match af {
         libc::AF_INET => {
             let addr = unsafe { *(src as *const [u8; 4]) };
-            let s = format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]);
+            let mut s = crate::mem::String::new();
+            use std::fmt::Write;
+            let _ = write!(s, "{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]);
             if s.len() + 1 > size as usize { return std::ptr::null(); }
-            // Dotted-quad strings never contain NUL; null on the impossible.
-            let Ok(cs) = CString::new(s) else { return std::ptr::null() };
-            let bytes = cs.as_bytes_with_nul();
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len()) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(s.as_ptr(), dst as *mut u8, s.len());
+                *dst.add(s.len()) = 0;
+            }
             dst
         }
         libc::AF_INET6 => {
             let addr = unsafe { *(src as *const [u8; 16]) };
             let ip6 = std::net::Ipv6Addr::from(addr);
-            let s = ip6.to_string();
+            let mut s = crate::mem::String::new();
+            use std::fmt::Write;
+            let _ = write!(s, "{ip6}");
             if s.len() + 1 > size as usize { return std::ptr::null(); }
-            // IPv6 display strings never contain NUL; null on the impossible.
-            let Ok(cs) = CString::new(s) else { return std::ptr::null() };
-            let bytes = cs.as_bytes_with_nul();
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len()) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(s.as_ptr(), dst as *mut u8, s.len());
+                *dst.add(s.len()) = 0;
+            }
             dst
         }
         _ => std::ptr::null(),

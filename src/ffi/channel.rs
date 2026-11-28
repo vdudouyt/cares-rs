@@ -11,33 +11,8 @@ use crate::ffi::ares_options::{ares_sock_state_cb, ARES_OPT_SORTLIST};
 use crate::ffi::ares_socket::SocketConfig;
 use crate::ffi::event_thread::{self, EventThread};
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, Condvar, Mutex};
-
-/// Format `server` on the stack and invoke the application's server-state
-/// callback. Lives in the FFI layer because core forbids `unsafe`.
-fn invoke_server_state(
-    callback: AresServerStateCallback,
-    arg: *mut libc::c_void,
-    server: std::net::SocketAddr,
-    ok: bool,
-    tcp: bool,
-) {
-    // `ip:port` / `[ip6%scope]:port` is at most 64 bytes: format it on the
-    // stack (no allocation per callback). The buffer starts zeroed and the
-    // last byte is never written, so the text is always NUL-terminated.
-    let mut buf = [0u8; 80];
-    {
-        let mut text = &mut buf[..79];
-        if std::io::Write::write_fmt(&mut text, format_args!("{server}")).is_err() {
-            return;
-        }
-    }
-    let flags = if tcp { ARES_SERV_STATE_TCP } else { ARES_SERV_STATE_UDP };
-    // SAFETY: `callback` and `arg` are what the application registered via
-    // ares_set_server_state_callback; `buf` is a NUL-terminated string that
-    // outlives the call.
-    unsafe { callback(buf.as_ptr().cast(), c_int::from(ok), flags, arg) };
-}
+use crate::mem::Vec;
+use std::sync::{Condvar, Mutex};
 
 /// The C-visible channel: core state plus the channel-level C callbacks.
 ///
@@ -50,7 +25,7 @@ pub struct ChannelData {
     pub(crate) state: RefCell<AsyncClient>,
     /// Concrete handle to the same factory held as `Rc<dyn SocketFactory>` in
     /// `state`; rebuilt copy-on-write. Deep-cloned by ares_dup (`Rc` isn't atomic).
-    pub(crate) socket_factory: RefCell<std::rc::Rc<CSocketFactory>>,
+    pub(crate) socket_factory: RefCell<crate::mem::Rc<CSocketFactory>>,
     pub(crate) server_state_callback: Cell<ares_server_state_callback>,
     pub(crate) server_state_callback_arg: Cell<*mut libc::c_void>,
     pub(crate) pending_write_cb: Cell<ares_pending_write_cb>,
@@ -65,7 +40,7 @@ pub struct ChannelData {
     /// The running event thread, when `event_mode` is set.
     pub(crate) event: RefCell<Option<EventThread>>,
     /// Per-channel recursive lock; user callbacks fire while it is held.
-    pub(crate) lock: Arc<ReentrantMutex>,
+    pub(crate) lock: ReentrantMutex,
 }
 
 // SAFETY: the C handle is never shared without the per-channel ReentrantMutex.
@@ -76,7 +51,7 @@ pub struct ChannelData {
 unsafe impl Sync for ChannelData {}
 
 impl ChannelData {
-    pub(crate) fn new(state: AsyncClient, socket_factory: std::rc::Rc<CSocketFactory>, rt: Runtime<c_int>) -> Self {
+    pub(crate) fn new(state: AsyncClient, socket_factory: crate::mem::Rc<CSocketFactory>, rt: Runtime<c_int>) -> Self {
         ChannelData {
             state: RefCell::new(state),
             socket_factory: RefCell::new(socket_factory),
@@ -90,14 +65,14 @@ impl ChannelData {
             event_mode: Cell::new(false),
             evsys: Cell::new(crate::ffi::ARES_EVSYS_DEFAULT),
             event: RefCell::new(None),
-            lock: Arc::new(ReentrantMutex::new()),
+            lock: ReentrantMutex::new(),
         }
     }
 
     /// ares_dup: deep-clone the factory rather than sharing its `Rc` (duplicated
     /// event channels each have their own thread; `Rc` refcounts aren't atomic).
     pub(crate) fn dup_from(&self) -> Self {
-        let socket_factory = std::rc::Rc::new((**self.socket_factory.borrow()).clone());
+        let socket_factory = crate::mem::rc((**self.socket_factory.borrow()).clone());
         let rt = Runtime::default();
         let mut state = self.state.borrow().duplicate(rt.handle());
         state.set_socket_factory(socket_factory.clone());
@@ -114,7 +89,7 @@ impl ChannelData {
             event_mode: Cell::new(self.event_mode.get()),
             evsys: Cell::new(self.evsys.get()),
             event: RefCell::new(None),
-            lock: Arc::new(ReentrantMutex::new()),
+            lock: ReentrantMutex::new(),
         };
         // The duplicate has fresh core state: rebuild its hook (not an `Rc`
         // clone — a duplicated event channel runs on its own thread).
@@ -152,7 +127,7 @@ impl ChannelData {
     /// Fresh channel before the no-nameserver fallback; options are applied
     /// first so ARES_FLAG_NO_DFLT_SVR and explicit servers win.
     pub(crate) fn new_unfinalized(resolvconf: Option<&str>) -> Self {
-        let factory = std::rc::Rc::new(CSocketFactory::default());
+        let factory = crate::mem::rc(CSocketFactory::default());
         let rt = Runtime::default();
         let state = AsyncClient::from_sysconfig_path(factory.clone(), resolvconf, rt.handle());
         ChannelData::new(state, factory, rt)
@@ -165,7 +140,7 @@ impl ChannelData {
     }
 
     /// Install a rebuilt factory, keeping the concrete handle and core `Rc` in sync.
-    pub(crate) fn apply_socket_factory(&self, factory: std::rc::Rc<CSocketFactory>) {
+    pub(crate) fn apply_socket_factory(&self, factory: crate::mem::Rc<CSocketFactory>) {
         self.state.borrow_mut().set_socket_factory(factory.clone());
         *self.socket_factory.borrow_mut() = factory;
     }
@@ -183,7 +158,9 @@ impl ChannelData {
         fut: impl std::future::Future<Output = T> + 'static,
         on: impl FnOnce(Result<T, c_int>) + 'static,
     ) {
-        let _ = self.rt.spawn(fut, on);
+        if let Err((crate::async_runtime::SpawnError::NoMemory, on)) = self.rt.try_spawn(fut, on) {
+            on(Err(ARES_ENOMEM));
+        }
         self.rt.run_ready();
         // New fds/timers may have been published: wake now rather than waiting
         // for the idle poll to expire.
@@ -228,7 +205,7 @@ impl ChannelData {
     }
 
     pub(crate) fn all_poll_fds(&self) -> Vec<(i32, bool)> {
-        self.rt.interests()
+        self.rt.interests().into_iter().collect()
     }
 
     /// Called as the event thread starts: turn on the reactor's change log (the
@@ -302,10 +279,26 @@ impl ChannelData {
     /// succeeds or fails; the callback may re-enter the channel.
     fn install_server_state_hook(&self) {
         let arg = self.server_state_callback_arg.get();
-        let hook = self
-            .server_state_callback
-            .get()
-            .map(|callback| ServerStateHook { callback, arg, invoke: invoke_server_state });
+        let hook = self.server_state_callback.get().map(|cb| -> ServerStateHook {
+            crate::mem::rc(move |server: std::net::SocketAddr, ok: bool, tcp: bool| {
+                // `ip:port` / `[ip6%scope]:port` is at most 64 bytes: format it
+                // on the stack (no allocation per callback). The buffer starts
+                // zeroed and the last byte is never written, so the text is
+                // always NUL-terminated.
+                let mut buf = [0u8; 80];
+                {
+                    let mut text = &mut buf[..79];
+                    if std::io::Write::write_fmt(&mut text, format_args!("{server}")).is_err() {
+                        return;
+                    }
+                }
+                let flags = if tcp { ARES_SERV_STATE_TCP } else { ARES_SERV_STATE_UDP };
+                // SAFETY: `cb` and `arg` are what the application registered via
+                // ares_set_server_state_callback; `buf` is a NUL-terminated
+                // string that outlives the call.
+                unsafe { cb(buf.as_ptr().cast(), c_int::from(ok), flags, arg) };
+            })
+        });
         *self.state.borrow().shared.server_state_hook.borrow_mut() = hook;
     }
 }
@@ -393,25 +386,23 @@ impl Drop for ReentrantGuard<'_> {
 }
 
 /// Lock a channel and return the guard plus a shared view; `None` for NULL.
-/// The guard is `'static` because the channel can't be freed while locked
-/// (`ares_destroy` joins the event thread first); don't outlive the frame.
+/// The channel must remain alive for the returned view and lock guard.
 /// Re-entrant calls get another shared view; all mutation goes through the
 /// channel's interior mutability, so no second `&mut ChannelData` is minted.
 ///
 /// # Safety
 /// `channel` must be NULL or a live channel handle.
-pub(crate) unsafe fn channel_access<'a>(channel: *const ChannelData) -> Option<(ReentrantGuard<'static>, &'a ChannelData)> {
+pub(crate) unsafe fn channel_access<'a>(channel: *const ChannelData) -> Option<(ReentrantGuard<'a>, &'a ChannelData)> {
     if channel.is_null() { return None; }
-    // SAFETY: caller guarantees a live channel; the lock Arc outlives this
-    // borrow (destroy waits for the lock before freeing the channel).
-    let lock: &'static ReentrantMutex = unsafe { &*((*channel).lock.as_ref() as *const ReentrantMutex) };
-    Some((lock.lock(), unsafe { &*channel }))
+    // SAFETY: caller guarantees a live channel for the duration of this access.
+    let data = unsafe { &*channel };
+    Some((data.lock.lock(), data))
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ares_init(out_channel: *mut Channel) -> c_int {
-    let channel = Box::into_raw(Box::new(ChannelData::new_default()));
+    let channel = crate::mem::into_raw(crate::mem::boxed_infallible(ChannelData::new_default()));
     unsafe { *out_channel = channel };
     ARES_SUCCESS
 }
@@ -424,14 +415,13 @@ pub unsafe extern "C" fn ares_dup(dest: *mut Channel, source: *const ChannelData
 
 fn dup_impl(dest: *mut Channel, source: *const ChannelData) -> c_int {
     if dest.is_null() || source.is_null() { return ARES_ENOTINITIALIZED; }
-    let lock = unsafe { (*source).lock.clone() };
-    let guard = lock.lock();
-    let channeldata = unsafe { &*source }.dup_from();
+    let Some((guard, source)) = (unsafe { channel_access(source) }) else { return ARES_ENOTINITIALIZED; };
+    let channeldata = source.dup_from();
     drop(guard);
-    let channel = Box::into_raw(Box::new(channeldata));
+    let channel = crate::mem::into_raw(crate::mem::boxed_infallible(channeldata));
     let event_mode = unsafe { (*channel).event_mode.get() };
     if event_mode && !event_thread::start(channel) {
-        drop(unsafe { Box::from_raw(channel) });
+        unsafe { crate::mem::drop_box(channel) };
         return ARES_ENOMEM;
     }
     unsafe { *dest = channel };
@@ -470,7 +460,7 @@ fn destroy_impl(channel: *mut ChannelData) {
     data.abort_all(ARES_EDESTRUCTION);
     // Release the recursive lock before freeing the channel (and the lock).
     drop(guard);
-    drop(unsafe { Box::from_raw(channel) });
+    unsafe { crate::mem::drop_box(channel) };
 }
 
 #[no_mangle]
@@ -569,13 +559,11 @@ pub unsafe extern "C" fn ares_set_servers_ports(channel: Channel, head: *const A
 pub unsafe extern "C" fn ares_get_servers_ports(channel: *const ChannelData, out: *mut *mut AresAddrPortNode) -> c_int {
     if out.is_null() { return ARES_ENODATA; }
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return ARES_ENODATA; };
-    let Some(ptr) = get_servers_ports_ptr(channeldata) else { unsafe { *out = std::ptr::null_mut() }; return ARES_SUCCESS; };
-    unsafe { *out = ptr };
-    ARES_SUCCESS
+    unsafe { ares_fn_wrapper(out, || get_servers_ports_ptr(channeldata)) }
 }
 
-fn get_servers_ports_ptr(channeldata: &ChannelData) -> Option<*mut AresAddrPortNode> {
-    let mut data: Vec<AresAddrPortNode> = vec![];
+fn get_servers_ports_ptr(channeldata: &ChannelData) -> Result<*mut AresAddrPortNode, c_int> {
+    let mut data = clinkedlist::ReplyList::new();
     for (ip, udp_port, tcp_port, _scope) in channeldata.state.borrow().server_list() {
         let (family, addr) = match ip {
             IpAddr::V4(v4) => {
@@ -592,13 +580,9 @@ fn get_servers_ports_ptr(channeldata: &ChannelData) -> Option<*mut AresAddrPortN
             addr,
             udp_port: udp_port as c_int,
             tcp_port: tcp_port as c_int,
-        });
+        })?;
     }
-    let replies = clinkedlist::chain_nodes(data)?;
-    let aresdata: AresData<AresAddrPortNode> = AresData { data_type: AresAddrPortNode::datatype(), data: replies };
-    let aresdata = Box::into_raw(Box::new(aresdata));
-    // SAFETY: aresdata was just allocated and is owned by the caller.
-    Some(unsafe { &mut (*aresdata).data })
+    Ok(data.into_raw())
 }
 
 #[no_mangle]
@@ -639,10 +623,8 @@ fn set_servers_csv_str(channeldata: &ChannelData, s: &str) -> c_int {
     // list, matching c-ares.
     let mut specs = Vec::with_capacity(parsed.len());
     {
-        // Clone the Rc so the user's aif_nametoindex callback (which may
-        // re-enter the channel) runs without a live RefCell borrow.
-        let factory = channeldata.socket_factory.borrow().clone();
-        for entry in parsed {
+        let factory = channeldata.socket_factory.borrow();
+        for entry in parsed.into_iter() {
             let scope_id = match entry.iface.as_deref() {
                 Some(iface) => match factory.if_nametoindex(iface) {
                     Some(index) => index,
@@ -747,15 +729,13 @@ pub unsafe extern "C" fn ares_set_socket_callback(channel: Channel, callback: ar
 pub unsafe extern "C" fn ares_get_servers(channel: *const ChannelData, out: *mut *mut ares_addr_node) -> c_int {
     if out.is_null() { return ARES_ENODATA; }
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return ARES_ENODATA; };
-    let Some(ptr) = get_servers_ptr(channeldata) else { unsafe { *out = std::ptr::null_mut() }; return ARES_SUCCESS; };
-    unsafe { *out = ptr };
-    ARES_SUCCESS
+    unsafe { ares_fn_wrapper(out, || get_servers_ptr(channeldata)) }
 }
 
 /// Build the ares_addr_node chain for ares_get_servers (wrapped in `AresData` so
 /// the caller can free it with ares_free_data, the c-ares contract).
-fn get_servers_ptr(channeldata: &ChannelData) -> Option<*mut ares_addr_node> {
-    let mut data: Vec<ares_addr_node> = vec![];
+fn get_servers_ptr(channeldata: &ChannelData) -> Result<*mut ares_addr_node, c_int> {
+    let mut data = clinkedlist::ReplyList::new();
     for (ip, _, _, _scope) in channeldata.state.borrow().server_list() {
         let (family, addr) = match ip {
             IpAddr::V4(v4) => {
@@ -764,41 +744,46 @@ fn get_servers_ptr(channeldata: &ChannelData) -> Option<*mut ares_addr_node> {
             }
             IpAddr::V6(v6) => (libc::AF_INET6, AresAddrUnion { addr6: ares_in6_addr::from_octets(v6.octets()) }),
         };
-        data.push(ares_addr_node { next: std::ptr::null_mut(), family, addr });
+        data.push(ares_addr_node { next: std::ptr::null_mut(), family, addr })?;
     }
-    let chain = clinkedlist::chain_nodes(data)?;
-    let aresdata: AresData<ares_addr_node> = AresData { data_type: ares_addr_node::datatype(), data: chain };
-    let aresdata = Box::into_raw(Box::new(aresdata));
-    // SAFETY: aresdata was just allocated and is owned by the caller.
-    Some(unsafe { &mut (*aresdata).data })
+    Ok(data.into_raw())
 }
 
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ares_get_servers_csv(channel: *const ChannelData) -> *mut c_char {
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return std::ptr::null_mut(); };
-    let servers = channeldata.state.borrow().server_list();
-    // Prefer the adapter-provided interface name for a scoped IPv6 entry, and
-    // fall back to the numeric index when no `aif_indextoname` is available.
-    // Clone the Rc so the user's aif_indextoname callback (which may re-enter
-    // the channel) runs without a live RefCell borrow.
-    let factory = channeldata.socket_factory.borrow().clone();
-    let csv = servers
-        .iter()
-        .map(|&(ip, udp_port, _tcp_port, scope)| match ip {
-            IpAddr::V6(_) if scope != 0 => {
-                let scope = factory
-                    .if_indextoname(scope)
-                    .unwrap_or_else(|| scope.to_string());
-                format!("[{}%{}]:{}", ip, scope, udp_port)
-            }
-            IpAddr::V6(_) => format!("[{}]:{}", ip, udp_port),
-            _ => format!("{}:{}", ip, udp_port),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
+    let Some(csv) = servers_csv(channeldata) else { return std::ptr::null_mut(); };
     // CSV of IP/port strings never contains a NUL; null return on OOM is the sentinel.
     unsafe { malloc_cstr(csv.as_bytes()) }
+}
+
+fn servers_csv(channeldata: &ChannelData) -> Option<crate::mem::FallibleString> {
+    use std::fmt::Write;
+    let state = channeldata.state.borrow();
+    // Prefer the adapter-provided interface name for a scoped IPv6 entry, and
+    // fall back to the numeric index when no `aif_indextoname` is available.
+    let factory = channeldata.socket_factory.borrow();
+    let mut csv = crate::mem::FallibleString::new();
+    for (i, (ip, udp_port, _tcp_port, scope)) in state.server_list().enumerate() {
+        if i != 0 { csv.push_str(",").ok()?; }
+        match ip {
+            IpAddr::V6(_) if scope != 0 => {
+                let mut buf = [0; 64];
+                match factory.if_indextoname(scope, &mut buf) {
+                    Some(name) => {
+                        write!(csv, "[{ip}%").ok()?;
+                        csv.push_lossy(name.to_bytes()).ok()?;
+                        write!(csv, "]:{udp_port}").ok()?;
+                    }
+                    None => write!(csv, "[{ip}%{scope}]:{udp_port}").ok()?,
+                }
+            }
+            IpAddr::V6(_) => write!(csv, "[{ip}]:{udp_port}").ok()?,
+            _ => write!(csv, "{ip}:{udp_port}").ok()?,
+        }
+    }
+    Some(csv)
 }
 
 #[no_mangle]
@@ -913,7 +898,7 @@ mod tests {
     /// it directly and Tree Borrows can see any re-entrant `&mut ChannelData`.
     #[test]
     fn reentrant_spawn_from_poll_is_aliasing_clean() {
-        let channel = Box::into_raw(Box::new(ChannelData::new_default()));
+        let channel = crate::mem::into_raw(crate::mem::boxed_infallible(ChannelData::new_default()));
         // SAFETY: `channel` is a live Box for the whole test; the guards are
         // dropped before it is.
         let (guard, outer) = unsafe { channel_access(channel) }.expect("live channel");
@@ -935,6 +920,6 @@ mod tests {
         outer.spawn(fut, |_| {});
         drop(guard);
         // SAFETY: the last guard is gone and nothing else references the Box.
-        drop(unsafe { Box::from_raw(channel) });
+        unsafe { crate::mem::drop_box(channel) };
     }
 }

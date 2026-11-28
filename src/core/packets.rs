@@ -1,16 +1,18 @@
-use std::borrow::Cow;
 use arrayvec::ArrayVec;
 use std::net::IpAddr;
+use std::ops::Deref;
 
-use crate::core::dns_record::push_escaped_label;
+use crate::mem::{CString, String};
+#[cfg(test)]
+use crate::mem::BufMut;
 
 /// DNS label segments per name ("www.example.com" = 3). IPv6 reverse DNS
 /// (ip6.arpa) needs up to 34.
 const MAX_LABEL_PARTS: usize = 40;
 
-/// Wire labels are arbitrary bytes, not necessarily UTF-8.
-pub type LabelVec<'a> = ArrayVec<&'a [u8], MAX_LABEL_PARTS>;
+pub type LabelVec<'a> = ArrayVec<&'a str, MAX_LABEL_PARTS>;
 
+#[derive(Clone, Debug)]
 pub struct SliceBuf<'a> {
     data: &'a [u8],
     pub(crate) pos: usize,
@@ -82,10 +84,13 @@ impl DnsHeader {
     }
 
     #[cfg(test)]
-    pub fn write(&self, b: &mut Vec<u8>) {
-        for value in [self.transaction_id, self.flags, self.qdcount, self.ancount, self.nscount, self.arcount] {
-            b.extend_from_slice(&value.to_be_bytes());
-        }
+    pub fn write<B: BufMut>(&self, b: &mut B) {
+        b.put_u16(self.transaction_id);
+        b.put_u16(self.flags);
+        b.put_u16(self.qdcount);
+        b.put_u16(self.ancount);
+        b.put_u16(self.nscount);
+        b.put_u16(self.arcount);
     }
 }
 
@@ -100,7 +105,7 @@ impl<'a> DnsQuery<'a> {
     #[cfg(test)]
     pub fn new(domain: &'a str, qtype: u16, qclass: u16) -> DnsQuery<'a> {
         DnsQuery {
-            name: domain.split('.').map(str::as_bytes).collect(),
+            name: domain.split('.').collect(),
             qtype,
             qclass
         }
@@ -112,14 +117,14 @@ impl<'a> DnsQuery<'a> {
         Some(DnsQuery { name: label.name, qtype, qclass })
     }
     #[cfg(test)]
-    pub fn write(&self, b: &mut Vec<u8>) {
+    pub fn write<B: BufMut>(&self, b: &mut B) {
         for label in &self.name {
-            b.push(label.len() as u8);
-            b.extend_from_slice(label);
+            b.put_u8(label.len() as u8);
+            b.put_slice(label.as_bytes());
         }
-        b.push(0);
-        b.extend_from_slice(&self.qtype.to_be_bytes());
-        b.extend_from_slice(&self.qclass.to_be_bytes());
+        b.put_u8(0);
+        b.put_u16(self.qtype);
+        b.put_u16(self.qclass);
     }
 }
 
@@ -133,7 +138,7 @@ impl<'a> DnsLabel<'a> {
     #[cfg(test)]
     pub fn new(name: &[&'a str], offset: Option<u16>) -> DnsLabel<'a> {
         let mut v = LabelVec::new();
-        for &s in name { v.push(s.as_bytes()); }
+        for &s in name { v.push(s); }
         DnsLabel { name: v, offset }
     }
     pub fn parse(buf: &mut SliceBuf<'a>) -> Option<DnsLabel<'a>> {
@@ -163,83 +168,52 @@ impl<'a> DnsLabel<'a> {
                 return None;
             }
 
-            let Some(s) = buf.get_slice(len as usize) else { buf.pos = saved_pos; return None; };
+            let Some(s) = buf.get_str(len as usize) else { buf.pos = saved_pos; return None; };
             if name.try_push(s).is_err() { buf.pos = saved_pos; return None; }
         }
 
         Some(DnsLabel { name, offset })
     }
-    pub fn build_string(&self, main_buf: &[u8]) -> Option<String> {
-        if self.offset.is_none() {
-            return Some(join_escaped_labels(self.name.iter()));
-        }
+    pub(crate) fn build_string(&self, main_buf: &[u8]) -> Option<String> {
         let mut result = String::new();
-        let mut idx = 0;
-        for &s in self.name.iter() {
-            if idx > 0 { result.push('.'); }
-            push_escaped_label(s, &mut result);
-            idx += 1;
-        }
-
-        // Follow the chain, rejecting offsets that loop.
-        let mut current_offset = self.offset;
-        let mut visited = std::collections::HashSet::new();
-        while let Some(off) = current_offset {
-            if !visited.insert(off) {
-                return None;
-            }
-            let mut pos = off as usize;
-            loop {
-                let &len = main_buf.get(pos)?;
-                pos += 1;
-                if len == 0 {
-                    current_offset = None;
-                    break;
-                }
-                if len & 0xc0 == 0xc0 {
-                    let &low = main_buf.get(pos)?;
-                    pos += 1;
-                    let _ = pos; // suppress unused
-                    current_offset = Some(((len as u16 & 0x3f) << 8) | low as u16);
-                    break;
-                }
-                if len & 0xc0 != 0 || len > 63 {
-                    return None;
-                }
-                let end = pos + len as usize;
-                let label_bytes = main_buf.get(pos..end)?;
-                if idx > 0 { result.push('.'); }
-                push_escaped_label(label_bytes, &mut result);
-                idx += 1;
-                pos = end;
-            }
-        }
+        self.write_to(main_buf, &mut result).ok()?;
         Some(result)
     }
+
+    /// Render into caller-provided storage; traversing labels never allocates.
+    pub(crate) fn write_to(&self, packet: &[u8], out: &mut impl std::fmt::Write) -> Result<(), crate::core::AresError> {
+        use crate::ffi::error::{ARES_EBADRESP, ARES_ENOMEM};
+        let suffix = self.offset.map(|off| {
+            crate::core::wire_name::Name::parse(packet, &mut usize::from(off)).ok_or(ARES_EBADRESP)
+        }).transpose()?;
+        let labels = self.name.iter().map(|s| s.as_bytes()).chain(suffix.into_iter().flat_map(|n| n.labels()));
+        for (i, label) in labels.enumerate() {
+            if i != 0 { out.write_char('.').map_err(|_| ARES_ENOMEM)?; }
+            for &b in label {
+                if b == b'.' || b == b'\\' { out.write_char('\\').map_err(|_| ARES_ENOMEM)?; }
+                out.write_char(b as char).map_err(|_| ARES_ENOMEM)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_cstring(&self, packet: &[u8]) -> Result<crate::mem::CString, i32> {
+        let mut out = crate::mem::FallibleString::new();
+        self.write_to(packet, &mut out).map_err(|e| e.code())?;
+        crate::mem::CString::from_string(out).map_err(|e| e.code())
+    }
     /// `build_string` as a C string; None when the name has an embedded NUL.
-    pub fn build_cstring(&self, main_buf: &[u8]) -> Option<std::ffi::CString> {
-        std::ffi::CString::new(self.build_string(main_buf)?).ok()
+    pub(crate) fn build_cstring(&self, main_buf: &[u8]) -> Option<CString> {
+        CString::new(self.build_string(main_buf)?.as_bytes()).ok()
     }
 }
 
-impl RRParser<'_> for std::ffi::CString {
-    fn parse_rr(answer: &DnsAnswer<'_>) -> Option<std::ffi::CString> {
+impl RRParser<'_> for CString {
+    fn parse_rr(answer: &DnsAnswer<'_>) -> Option<CString> {
         let mut buf = SliceBuf::new(answer.data);
         let name = DnsLabel::parse(&mut buf)?;
         name.build_cstring(answer.data)
     }
-}
-
-/// Join DNS labels with '.', escaping bytes as c-ares renders wire names.
-pub(crate) fn join_escaped_labels<'a, I: Iterator<Item = &'a &'a [u8]>>(labels: I) -> String {
-    let mut result = String::new();
-    for (i, label) in labels.enumerate() {
-        if i > 0 {
-            result.push('.');
-        }
-        push_escaped_label(label, &mut result);
-    }
-    result
 }
 
 #[derive(Debug, PartialEq)]
@@ -287,7 +261,7 @@ impl<'a> DnsFrame<'a> {
         }
         Some(DnsFrame { transaction_id: header.transaction_id, flags: header.flags, queries, answers })
     }
-    pub fn write(&self, b: &mut Vec<u8>) {
+    pub fn write<B: BufMut>(&self, b: &mut B) {
         let header = DnsHeader {
             transaction_id: self.transaction_id,
             flags: self.flags,
@@ -354,9 +328,26 @@ impl<'a> Parser<'a> for CaaReply<'a> {
     }
 }
 
+/// A TXT value: the common single segment borrows the packet, while joined
+/// segments own callback-backed storage.
 #[derive(Debug, PartialEq)]
+#[allow(dead_code)] // Constructed by the legacy TXT parser.
+pub enum TxtData<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+impl Deref for TxtData<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self { Self::Borrowed(text) => text, Self::Owned(text) => text }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+#[allow(dead_code)] // public parser type; the C TXT path consumes owned records.
 pub struct TxtReply<'a> {
-    pub txt: Cow<'a, str>,
+    pub txt: TxtData<'a>,
     pub length: usize,
 }
 
@@ -366,37 +357,25 @@ impl<'a> Parser<'a> for TxtReply<'a> {
         let first = parse_prefixed_str(buf)?;
         if buf.remaining() == 0 {
             let length = first.len();
-            return Some(TxtReply { txt: Cow::Borrowed(first), length });
+            return Some(TxtReply { txt: TxtData::Borrowed(first), length });
         }
         let mut joined = String::from(first);
         while buf.remaining() > 0 {
             joined.push_str(parse_prefixed_str(buf)?);
         }
         let length = joined.len();
-        Some(TxtReply { txt: Cow::Owned(joined), length })
+        Some(TxtReply { txt: TxtData::Owned(joined), length })
     }
 }
 
 #[derive(Debug, PartialEq)]
+#[allow(dead_code)] // Used by the C TXT reply builder.
 pub struct TxtReplyExt<'a> {
     pub txt: &'a str,
     pub length: usize,
     pub record_start: bool,
 }
 
-impl<'a> Parser<'a> for Vec<TxtReplyExt<'a>> {
-    fn parse(buf: &mut SliceBuf<'a>) -> Option<Vec<TxtReplyExt<'a>>> {
-        let mut record_start = true;
-        let mut ret: Vec<TxtReplyExt<'a>> = vec![];
-        while buf.remaining() > 0 {
-            let txt = parse_prefixed_str(buf)?;
-            let length = txt.len();
-            ret.push(TxtReplyExt { txt, length, record_start });
-            record_start = false;
-        }
-        Some(ret)
-    }
-}
 
 impl<'a, T: Parser<'a>> RRParser<'a> for T {
     fn parse_rr(answer: &DnsAnswer<'a>) -> Option<T> {
@@ -583,7 +562,7 @@ mod tests {
             nscount: 0,
             arcount: 0
         };
-        let mut vec: Vec<u8> = vec![];
+        let mut vec = crate::mem::ByteBuf::new();
         header.write(&mut vec);
         let expected = b"\x8a\x70\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00";
         assert_eq!(vec, expected);
@@ -662,7 +641,7 @@ mod tests {
     #[test]
     fn test_write_dns_query() {
         let question = DnsQuery::new("google.com", 1, 1);
-        let mut vec: Vec<u8> = vec![];
+        let mut vec = crate::mem::ByteBuf::new();
         question.write(&mut vec);
         assert_eq!(vec, b"\x06\x67\x6f\x6f\x67\x6c\x65\x03\x63\x6f\x6d\x00\x00\x01\x00\x01");
     }
@@ -709,7 +688,7 @@ mod tests {
             queries: vec![query],
             answers: vec![],
         };
-        let mut vec: Vec<u8> = vec![];
+        let mut vec = crate::mem::ByteBuf::new();
         frame.write(&mut vec);
         assert_eq!(&vec[..], b"\x8a\x70\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06\x67\x6f\x6f\x67\x6c\x65\x03\x63\x6f\x6d\x00\x00\x01\x00\x01");
     }
@@ -724,7 +703,7 @@ mod tests {
     fn test_parse_txt_response() {
         let buf: Vec<u8> = b"\x04abcd".to_vec();
         let mut cur = SliceBuf::new(&buf);
-        let expected = TxtReply { length: 4, txt: Cow::Borrowed("abcd") };
+        let expected = TxtReply { length: 4, txt: TxtData::Borrowed("abcd") };
         assert_eq!(TxtReply::parse(&mut cur), Some(expected));
     }
 }

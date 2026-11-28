@@ -24,14 +24,17 @@ pub(crate) use lookups::*;
 pub(crate) use packet::*;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::ffi::{c_int, c_void, CString};
+use std::ffi::c_int;
+
+use crate::mem::{CString, String, Vec};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::task::Poll;
-use std::rc::Rc;
+use crate::mem::Rc;
 use std::time::{Duration, Instant};
 
+use crate::mem::{BufMut, ByteBuf};
 use futures_util::{select_biased, FutureExt};
 use rand::Rng;
 
@@ -43,13 +46,12 @@ use crate::async_runtime::Runtime;
 use crate::core::hostent::Hostent;
 use crate::core::hostfile::{AddressFamily, HostLookup, Hosts};
 use crate::core::lookup::{
-    is_localhost, is_onion_domain, qid_matches, same_questions, summarize, SearchPlan,
-    ServerHealth, ServerId, AF_INET, AF_INET6, RCODE_NOTIMP, RCODE_REFUSED, RCODE_SERVFAIL,
-    RTYPE_A, RTYPE_AAAA,
+    is_localhost, is_onion_domain, qid_matches, summarize, SearchPlan, ServerHealth, ServerId,
+    AF_INET, AF_INET6, RCODE_NOTIMP, RCODE_REFUSED, RCODE_SERVFAIL, RTYPE_A, RTYPE_AAAA,
 };
 use crate::core::dns_record::{ares_dns_record_t, class_isvalid, parse_record, rec_type_isvalid, write_record};
 use crate::plugins::edns::wire::EDNS_PACKETSZ;
-use crate::plugins::{Ctx, PluginImpl, Reply, Resend, ReceiveVerdict};
+use crate::plugins::{Ctx, Plugin, Reply, Resend, ReceiveVerdict};
 use crate::core::packets::AddrRecord;
 use crate::core::nameinfo::{
     assemble_nameinfo, format_ip_with_scope, get_service_string, nameinfo_from_hostname, AddrInfo, NameinfoReply,
@@ -63,7 +65,7 @@ use crate::core::sysconfig::SysConfig;
 use crate::core::AresError;
 use crate::ffi::dns_record::ARES_CLASS_IN;
 use crate::ffi::ares_options::{
-    ARES_FLAG_DNS0x20, ARES_FLAG_EDNS, ARES_FLAG_IGNTC, ARES_FLAG_NO_DFLT_SVR, ARES_FLAG_NOALIASES,
+    ARES_FLAG_EDNS, ARES_FLAG_IGNTC, ARES_FLAG_NO_DFLT_SVR, ARES_FLAG_NOALIASES,
     ARES_FLAG_NOCHECKRESP, ARES_FLAG_NORECURSE, ARES_FLAG_NOSEARCH, ARES_FLAG_PRIMARY,
     ARES_FLAG_STAYOPEN, ARES_FLAG_USEVC, ARES_OPT_DOMAINS, ARES_OPT_EDNSPSZ,
     ARES_OPT_EVENT_THREAD, ARES_OPT_FLAGS,
@@ -108,7 +110,7 @@ pub(crate) struct AsyncClient {
     pub shared: Rc<ChannelShared>,
     /// The registered query plugins ([`AsyncClient::add_plugin`]), in run
     /// order; shared by every lookup copy.
-    plugins: Vec<Rc<PluginImpl>>,
+    plugins: Vec<Rc<dyn Plugin>>,
     pub sortlist: Vec<SortlistEntry>,
     pub flags: i32,
     /// `ARES_OPT_EDNSPSZ` kept full-width until query construction, where
@@ -169,7 +171,7 @@ pub(crate) struct ChannelShared {
 
 impl ChannelShared {
     pub(crate) fn new() -> Rc<Self> {
-        Rc::new(ChannelShared {
+        crate::mem::rc(ChannelShared {
             health: RefCell::new(ServerHealth::default()),
             cache: RefCell::new(QueryCache::default()),
             tcp_pool: RefCell::new(TcpPool::new()),
@@ -231,7 +233,7 @@ impl AsyncClient {
 
     /// The hosts table; empty only on the channel-owned instance before first use.
     fn hostsfile(&self) -> Rc<Hosts> {
-        self.hosts.get().cloned().unwrap_or_default()
+        self.hosts.get().cloned().unwrap_or_else(|| crate::mem::rc(Hosts::default()))
     }
 
     /// Hosts lookup honouring ARES_AI_ENVHOSTS (`CARES_HOSTS`); HOSTALIASES
@@ -268,36 +270,23 @@ impl AsyncClient {
     /// (`ares_get_server_addr`); the transport is `tcp`. A server no longer in
     /// the list (it changed under the query) is not reported.
     fn fire_server_state_callbacks(&self, server: ServerId, ok: bool, tcp: bool) {
-        let hook = *self.shared.server_state_hook.borrow();
+        let hook = self.shared.server_state_hook.borrow().clone();
         let Some(hook) = hook else { return };
         if self.servers.contains(&server) {
-            hook.call(server.udp_addr(), ok, tcp);
+            hook(server.udp_addr(), ok, tcp);
         }
     }
 }
 
-/// The server-state callback as core sees it: a plain C callback plus its
-/// opaque argument. A `Copy` struct avoids a trait object and is ready for
-/// allocator-aware `Rc` once the channel moves to `fallible_collections2`.
-#[derive(Clone, Copy)]
-pub(crate) struct ServerStateHook {
-    pub(crate) callback: crate::ffi::AresServerStateCallback,
-    pub(crate) arg: *mut c_void,
-    pub(crate) invoke: fn(crate::ffi::AresServerStateCallback, *mut c_void, SocketAddr, bool, bool),
-}
-
-impl ServerStateHook {
-    pub(crate) fn call(&self, server: SocketAddr, ok: bool, tcp: bool) {
-        (self.invoke)(self.callback, self.arg, server, ok, tcp);
-    }
-}
+/// The server-state callback as core sees it: `(server address, ok, tcp)`.
+pub(crate) type ServerStateHook = Rc<dyn Fn(SocketAddr, bool, bool)>;
 
 /// A hostent lifecycle's result plus its timeout count, for `ares_host_callback`.
 pub(crate) type HostReply = (Result<Hostent, AresError>, c_int);
 
 /// What the raw (ares_query / ares_send) lifecycle delivers to C.
 pub(crate) enum Delivery {
-    Raw { result: Result<Vec<u8>, c_int>, timeouts: c_int },
+    Raw { result: Result<crate::mem::ByteBuf, c_int>, timeouts: c_int },
 }
 
 fn hosts_file_lookup(st: &AsyncClient, name: &str, family: i32) -> Result<HostLookup, AresError> {
@@ -315,4 +304,4 @@ fn no_servers(st: &AsyncClient) -> bool {
 }
 
 /// One `run_reserved_query()`'s result plus its timed-out attempt count.
-type QueryOutcome = (Result<Vec<u8>, c_int>, c_int);
+type QueryOutcome = (Result<crate::mem::ByteBuf, c_int>, c_int);

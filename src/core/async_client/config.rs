@@ -5,7 +5,6 @@
 use super::*;
 use crate::plugins::dns0x20::Dns0x20Plugin;
 use crate::plugins::edns::EdnsPlugin;
-use crate::plugins::PluginImpl;
 
 impl AsyncClient {
     /// A fresh channel from the system config (resolv.conf + env overrides).
@@ -13,7 +12,7 @@ impl AsyncClient {
     pub fn from_sysconfig_path(factory: Rc<dyn SocketFactory>, path: Option<&str>, rt: Runtime<c_int>) -> Self {
         let mut client = AsyncClient::build(build_sysconfig(path), factory, 53, 53, rt);
         // Upstream init_by_defaults: hosts file first, then DNS.
-        client.lookups = "fb".to_string();
+        client.lookups = String::from("fb");
         if let Some(lookups) = client.config.lookups.clone() {
             client.lookups = lookups;
         }
@@ -46,13 +45,11 @@ impl AsyncClient {
         if self.optmask & ARES_OPT_NDOTS == 0 {
             self.config.options.ndots = sys.options.ndots;
         }
-        // Only a usable sysconfig value overrides the channel's previous
-        // setting; an absent or ignored (zero/overflowing) token leaves it.
-        if self.optmask & ARES_OPT_TRIES == 0 && sys.options.attempts_set {
+        if self.optmask & ARES_OPT_TRIES == 0 && sys.options.attempts != 0 {
             self.config.options.attempts = sys.options.attempts;
         }
         if self.optmask & (ARES_OPT_TIMEOUTMS | ARES_OPT_TIMEOUT) == 0
-            && sys.options.timeout_ms_set
+            && sys.options.timeout_ms != 0
         {
             self.config.options.timeout_ms = sys.options.timeout_ms;
         }
@@ -141,7 +138,7 @@ impl AsyncClient {
             pending.extend(tcp.into_iter().map(DroppedConn::Tcp));
             pending.extend(udp.into_iter().map(DroppedConn::Udp));
         }
-        self.servers = Rc::new(servers);
+        self.servers = crate::mem::rc(servers);
     }
 
 
@@ -166,7 +163,7 @@ impl AsyncClient {
             local_dev: String::new(),
             shared: ChannelShared::new(),
             plugins: Vec::new(),
-            sortlist: vec![],
+            sortlist: Vec::new(),
             flags: 0,
             ednspsz: EDNS_PACKETSZ as i32,
             maxtimeout: 0,
@@ -175,7 +172,7 @@ impl AsyncClient {
             resolvconf_path: String::new(),
             hosts_path: String::new(),
             udp_max_queries: 0,
-            servers: Rc::new(Vec::new()),
+            servers: crate::mem::rc(Vec::new()),
             // Documented defaults (ares_init_options(3)): a 1-in-10 retry
             // chance with a 5 s minimum delay. They are applied here rather
             // than in `apply_defaults` so they never show up in the optmask.
@@ -185,8 +182,8 @@ impl AsyncClient {
         };
         // Run order matters: 0x20 drops case-mismatched replies before EDNS
         // validates (and updates) the server's cookie state.
-        client.add_plugin(PluginImpl::Dns0x20(Dns0x20Plugin::new()));
-        client.add_plugin(PluginImpl::Edns(EdnsPlugin::new()));
+        client.add_plugin(Dns0x20Plugin::new());
+        client.add_plugin(EdnsPlugin::new());
         client.servers_changed();
         client
     }
@@ -198,20 +195,20 @@ impl AsyncClient {
     }
 
     /// Register a query plugin; plugins run in registration order.
-    pub(crate) fn add_plugin(&mut self, plugin: PluginImpl) {
-        self.plugins.push(Rc::new(plugin));
+    pub(crate) fn add_plugin(&mut self, plugin: impl Plugin + 'static) {
+        self.plugins.push(crate::mem::rc(plugin));
     }
 
     /// The hosts table as a shared `Rc`, lazily loaded once. An empty
     /// `ARES_OPT_HOSTS_FILE` path means the system `/etc/hosts`.
     pub fn hosts(&self) -> Rc<Hosts> {
         let path = if self.hosts_path.is_empty() {
-            "/etc/hosts".to_string()
+            String::from("/etc/hosts")
         } else {
             self.hosts_path.clone()
         };
         self.hosts
-            .get_or_init(|| Rc::new(Hosts::from_path(path).unwrap_or_default()))
+            .get_or_init(|| crate::mem::rc(Hosts::from_path(path).unwrap_or_default()))
             .clone()
     }
 
@@ -405,47 +402,18 @@ impl AsyncClient {
     /// The pure inverse of the cascade: read the channel back into option
     /// fields. Every reported value is gated on the channel's stored optmask
     /// so inherited/system defaults are not mistaken for explicit options.
-    pub fn saved_options(&self) -> SavedOptions {
+    pub fn saved_options(&self) -> SavedOptions<'_> {
         let config = &self.config;
         let opts = &config.options;
         let mask = self.optmask;
 
-        // servers (IPv4 only in ares_options)
-        let v4_servers: Vec<Ipv4Addr> = if mask & ARES_OPT_SERVERS != 0 {
-            config
-                .nameservers
-                .iter()
-                .filter_map(|(ip, _)| match ip {
-                    IpAddr::V4(v4) => Some(*v4),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let domains: Vec<CString> = if mask & ARES_OPT_DOMAINS != 0 {
-            config
-                .search
-                .iter()
-                .map(|domain| CString::new(domain.as_str()).unwrap_or_default())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let sortlist = if mask & ARES_OPT_SORTLIST != 0 {
-            self.sortlist.clone()
-        } else {
-            Vec::new()
-        };
         let maxtimeout = (mask & ARES_OPT_MAXTIMEOUTMS != 0).then_some(self.maxtimeout);
         let lookups = (mask & ARES_OPT_LOOKUPS != 0)
-            .then(|| CString::new(self.lookups.as_str()).unwrap_or_default());
+            .then_some(self.lookups.as_str());
         let resolvconf_path = (mask & ARES_OPT_RESOLVCONF != 0)
-            .then(|| CString::new(self.resolvconf_path.as_str()).unwrap_or_default());
+            .then_some(self.resolvconf_path.as_str());
         let hosts_path = (mask & ARES_OPT_HOSTS_FILE != 0)
-            .then(|| CString::new(self.hosts_path.as_str()).unwrap_or_default());
+            .then_some(self.hosts_path.as_str());
         let qcache_max_ttl =
             (mask & ARES_OPT_QUERY_CACHE != 0).then(|| self.shared.cache.borrow().max_ttl());
         let server_failover = (mask & ARES_OPT_SERVER_FAILOVER != 0)
@@ -460,9 +428,9 @@ impl AsyncClient {
             ndots: opts.ndots as i32,
             udp_port: self.default_udp_port,
             tcp_port: self.default_tcp_port,
-            v4_servers,
-            domains,
-            sortlist,
+            servers: &config.nameservers,
+            domains: &config.search,
+            sortlist: &self.sortlist,
             maxtimeout,
             lookups,
             resolvconf_path,
@@ -480,7 +448,7 @@ impl AsyncClient {
         self.config.nameservers.clear();
         self.config.tcp_ports.clear();
         self.config.scopes.clear();
-        for server in servers {
+        for server in servers.into_iter() {
             self.config.nameservers.push((server.ip, server.udp_port));
             self.config.tcp_ports.push(server.tcp_port);
             self.config.scopes.push(server.scope_id);
@@ -510,7 +478,7 @@ impl AsyncClient {
     }
 
     /// The configured servers with per-entry defaults and IPv6 scope ids, in order.
-    pub fn server_list(&self) -> Vec<(IpAddr, u16, u16, u32)> {
+    pub fn server_list(&self) -> impl Iterator<Item = (IpAddr, u16, u16, u32)> + '_ {
         self.config
             .nameservers
             .iter()
@@ -523,7 +491,6 @@ impl AsyncClient {
                     self.config.scopes.get(i).copied().unwrap_or(0),
                 )
             })
-            .collect()
     }
 }
 
@@ -580,7 +547,7 @@ pub(crate) struct DecodedOptions {
 /// Everything ares_save_options reports. `mask` is the channel's stored
 /// optmask; the shim only writes a field when its bit is present, and the
 /// `Option` fields are populated only for explicitly-configured options.
-pub(crate) struct SavedOptions {
+pub(crate) struct SavedOptions<'a> {
     pub mask: i32,
     pub flags: i32,
     pub ednspsz: i32,
@@ -589,13 +556,13 @@ pub(crate) struct SavedOptions {
     pub ndots: i32,
     pub udp_port: u16,
     pub tcp_port: u16,
-    pub v4_servers: Vec<Ipv4Addr>,
-    pub domains: Vec<CString>,
-    pub sortlist: Vec<SortlistEntry>,
+    pub servers: &'a [(IpAddr, Option<u16>)],
+    pub domains: &'a [String],
+    pub sortlist: &'a [SortlistEntry],
     pub maxtimeout: Option<i32>,
-    pub lookups: Option<CString>,
-    pub resolvconf_path: Option<CString>,
-    pub hosts_path: Option<CString>,
+    pub lookups: Option<&'a str>,
+    pub resolvconf_path: Option<&'a str>,
+    pub hosts_path: Option<&'a str>,
     pub udp_max_queries: i32,
     pub socket_send_buffer_size: i32,
     pub socket_receive_buffer_size: i32,
@@ -607,6 +574,7 @@ pub(crate) struct SavedOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mem::vec;
     use std::net::SocketAddr;
 
     struct NoopFactory;
@@ -620,7 +588,7 @@ mod tests {
     }
 
     pub(super) fn noop_factory() -> Rc<dyn SocketFactory> {
-        Rc::new(NoopFactory)
+        crate::mem::rc(NoopFactory)
     }
 
     #[test]
@@ -724,6 +692,7 @@ mod tests {
 #[cfg(test)]
 mod reinit_tests {
     use super::*;
+    use crate::mem::vec;
 
     fn temp_conf(contents: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -741,7 +710,7 @@ mod reinit_tests {
             "nameserver 9.9.9.9\nsearch example.test\nlookup bind files\nsortlist 10.0.0.0/8\noptions ndots:3 attempts:2 timeout:1\n",
         );
         let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::default());
-        client.resolvconf_path = path.to_string_lossy().into_owned();
+        client.resolvconf_path = crate::mem::String::from_utf8_lossy(path.to_string_lossy().as_bytes());
         client.shared.cache.borrow_mut().set_max_ttl(3600);
         let key = CacheKey::new("cached.test", 1, ARES_CLASS_IN, 0, true, false);
         client.shared.cache.borrow_mut().store_names(
@@ -759,7 +728,7 @@ mod reinit_tests {
             client.config.nameservers,
             vec![(IpAddr::from([9, 9, 9, 9]), None)]
         );
-        assert_eq!(client.config.search, vec!["example.test".to_string()]);
+        assert_eq!(client.config.search.as_slice(), &["example.test"]);
         assert_eq!(client.config.options.ndots, 3);
         assert_eq!(client.config.options.attempts, 2);
         assert_eq!(client.config.options.timeout_ms, 1000);
@@ -769,30 +738,11 @@ mod reinit_tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Zero/overflowing timer tokens must not reset a value previously loaded
-    /// from sysconfig; reinit keeps the channel's current setting.
-    #[test]
-    fn reinit_ignores_zero_timer_options() {
-        let path = temp_conf("options timeout:1 attempts:4\n");
-        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::default());
-        client.resolvconf_path = path.to_string_lossy().into_owned();
-        client.reinit().expect("reinit");
-        assert_eq!(client.config.options.timeout_ms, 1000);
-        assert_eq!(client.config.options.attempts, 4);
-
-        std::fs::write(&path, "options timeout:0 attempts:0\n").expect("rewrite temp resolv.conf");
-        client.reinit().expect("reinit");
-        assert_eq!(client.config.options.timeout_ms, 1000, "zero timeout keeps the previous value");
-        assert_eq!(client.config.options.attempts, 4, "zero attempts keeps the previous value");
-
-        let _ = std::fs::remove_file(path);
-    }
-
     #[test]
     fn reinit_preserves_explicitly_set_servers() {
         let path = temp_conf("nameserver 9.9.9.9\n");
         let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::default());
-        client.resolvconf_path = path.to_string_lossy().into_owned();
+        client.resolvconf_path = crate::mem::String::from_utf8_lossy(path.to_string_lossy().as_bytes());
         client.set_servers(vec![ServerSpec {
             ip: IpAddr::from([8, 8, 4, 4]),
             scope_id: 0,

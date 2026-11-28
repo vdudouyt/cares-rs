@@ -1,11 +1,9 @@
 //! Parsed-reply engine for the legacy `ares_parse_*` API and lookup callbacks:
 //! classify replies by rcode, follow CNAME chains, and collect typed records.
 
-use std::ffi::CString;
+use crate::mem::{join, CString, Vec};
 
-use crate::core::packets::{
-    join_escaped_labels, DnsAnswer, DnsHeader, DnsLabel, DnsQuery, RRParser, SliceBuf,
-};
+use crate::core::packets::{DnsAnswer, DnsHeader, DnsLabel, DnsQuery, RRParser, SliceBuf};
 use crate::core::AresError;
 use crate::core::dns_record::{class_isvalid, rec_type_isvalid};
 use crate::ffi::dns_record::ARES_REC_TYPE_OPT;
@@ -25,7 +23,7 @@ pub fn expand_name_at(full_buf: &[u8], start: usize) -> Option<(CString, usize)>
     let label = DnsLabel::parse(&mut sbuf)?;
     let consumed = sbuf.pos;
     let name_str = label.build_string(full_buf)?;
-    CString::new(name_str).ok().map(|c| (c, consumed))
+    CString::new(name_str.as_bytes()).ok().map(|c| (c, consumed))
 }
 
 /// Expand a length-prefixed character-string; a body with an embedded NUL is
@@ -49,29 +47,71 @@ pub fn expand_string_at(full_buf: &[u8], start: usize) -> Option<(&[u8], usize)>
 #[derive(Debug)]
 pub struct ParsedResponse<'a> {
     pub query: DnsQuery<'a>,
-    pub answers: Vec<DnsAnswer<'a>>,
+    pub answers: AnswerSection<'a>,
+}
+
+/// A validated answer section. Iterating reparses borrowed views, not owned
+/// records, so validation and repeated scans need no heap storage.
+#[derive(Debug)]
+pub struct AnswerSection<'a> { data: &'a [u8], count: usize }
+impl<'a> AnswerSection<'a> {
+    pub fn len(&self) -> usize { self.count }
+    pub fn iter(&self) -> Answers<'a> {
+        Answers { buf: SliceBuf::new(self.data), remaining: self.count }
+    }
+}
+pub struct Answers<'a> { buf: SliceBuf<'a>, remaining: usize }
+impl<'a> Iterator for Answers<'a> {
+    type Item = DnsAnswer<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        self.remaining -= 1;
+        DnsAnswer::parse(&mut self.buf)
+    }
+}
+impl<'a> IntoIterator for AnswerSection<'a> {
+    type Item = DnsAnswer<'a>;
+    type IntoIter = Answers<'a>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
 }
 
 /// One CNAME hop in answer order: `alias` is the owner and `name` the target.
 /// Both are absent only for synthetic hosts-file canonical entries.
 #[derive(Debug, Clone)]
-pub struct CnameEntry {
+pub(crate) struct CnameEntry {
     pub ttl: u32,
     pub alias: Option<CString>,
     pub name: Option<CString>,
 }
 
 #[derive(Debug)]
-pub struct ParsedRRs<T> {
+pub(crate) struct ParsedRRs<T> {
     pub items: Vec<T>,
     pub name: CString,
     pub aliases: Vec<CString>,
     pub cnames: Vec<CnameEntry>,
     pub _limit_ttl: Option<u32>,
-    pub success: usize,
 }
 
 impl<'a> ParsedResponse<'a> {
+    /// Legacy parsers validate the echoed name and CNAME chain even when their
+    /// output type does not use those names. Do so without materializing them.
+    pub(crate) fn validate_names(&self, packet: &[u8]) -> Result<(), i32> {
+        struct NoNul;
+        impl std::fmt::Write for NoNul {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                if s.as_bytes().contains(&0) { Err(std::fmt::Error) } else { Ok(()) }
+            }
+        }
+        if self.query.name.iter().any(|s| s.as_bytes().contains(&0)) { return Err(ARES_EBADRESP); }
+        for answer in self.answers.iter().filter(|a| a.class == 1 && a.record_type == RECORD_TYPE_CNAME) {
+            let target = DnsLabel::parse(&mut SliceBuf::new(answer.data)).ok_or(ARES_EBADRESP)?;
+            target.write_to(packet, &mut NoNul).map_err(|_| ARES_EBADRESP)?;
+            answer.name.write_to(packet, &mut NoNul).map_err(|_| ARES_EBADRESP)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_buf(buf: &'a [u8]) -> Result<Self, AresError> {
         let mut sbuf = SliceBuf::new(buf);
         let header = DnsHeader::parse(&mut sbuf).ok_or(ARES_EBADRESP)?;
@@ -92,10 +132,9 @@ impl<'a> ParsedResponse<'a> {
         if answer_count == 0 {
             return Err(ARES_ENODATA.into());
         }
-        // Not preallocated: ancount is attacker-controlled (up to 65535) and a
-        // tiny response could otherwise reserve tens of MB. Each parse consumes
-        // >= 11 bytes, so the loop is self-bounding.
-        let mut answers = Vec::new();
+        // Validate once; retain only the byte range and count. Each iteration
+        // consumes >= 11 bytes, bounding work even for forged counts.
+        let start = sbuf.pos;
         for _ in 0..answer_count {
             let answer = DnsAnswer::parse(&mut sbuf).ok_or(ARES_EBADRESP)?;
             // Mirror ares_dns_parse: raw/unknown types skip class validation,
@@ -110,26 +149,20 @@ impl<'a> ParsedResponse<'a> {
             {
                 return Err(ARES_EFORMERR.into());
             }
-            answers.push(answer);
-        }
-        if answers.is_empty() {
-            return Err(ARES_ENODATA.into());
         }
         Ok(Self {
             query,
-            answers,
+            answers: AnswerSection { data: &buf[start..sbuf.pos], count: answer_count },
         })
     }
 
     pub(crate) fn process_answers<T: RRParser<'a>>(self, buf: &[u8], expected_record_type: u16) -> Result<ParsedRRs<T>, AresError> {
-        // The echoed question name is untrusted and may contain any wire byte;
-        // c-ares escapes it before it reaches a NUL-terminated C string.
-        let mut name = CString::new(join_escaped_labels(self.query.name.iter()))
-            .map_err(|_| AresError::from(ARES_EBADRESP))?;
+        // The echoed question name is untrusted and may contain a NUL.
+        let query_name = join(&self.query.name, ".");
+        let mut name = CString::new(query_name.as_bytes()).map_err(|_| AresError::from(ARES_EBADRESP))?;
         let mut items: Vec<T> = Vec::with_capacity(self.answers.len());
-        let mut success = 0;
-        let mut aliases: Vec<CString> = vec![];
-        let mut cnames: Vec<CnameEntry> = vec![];
+        let mut aliases = Vec::new();
+        let mut cnames = Vec::new();
         // Upstream clamps every A/AAAA TTL to the smallest CNAME TTL anywhere in
         // the answer section, regardless of record order.
         let min_cname_ttl = self
@@ -167,7 +200,6 @@ impl<'a> ParsedResponse<'a> {
             }
 
             if answer.record_type != expected_record_type {
-                success += 1;
                 continue;
             }
 
@@ -191,7 +223,6 @@ impl<'a> ParsedResponse<'a> {
             let Some(parsed) = T::parse_rr(&answer) else {
                 continue;
             };
-            success += 1;
             items.push(parsed);
         }
         // hostent h_name is the first CNAME target, not the end of the chain.
@@ -200,7 +231,7 @@ impl<'a> ParsedResponse<'a> {
                 name = first;
             }
         }
-        Ok(ParsedRRs { items, name, aliases, cnames, _limit_ttl: min_cname_ttl, success })
+        Ok(ParsedRRs { items, name, aliases, cnames, _limit_ttl: min_cname_ttl })
     }
 }
 
@@ -338,4 +369,3 @@ mod tests {
         assert_eq!(rrs.items[0].ttl, 60);
     }
 }
-

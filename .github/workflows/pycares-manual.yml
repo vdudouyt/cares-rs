@@ -24,8 +24,10 @@ jobs:
       - name: Checkout cares-rs
         uses: actions/checkout@v4
 
-      - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install nightly Rust
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup default nightly
 
       - name: Cache Cargo
         uses: actions/cache@v4

@@ -65,11 +65,11 @@ pub(crate) enum Resend {
 /// A protocol extension hooked into every query. Every hook defaults to a no-op.
 pub(crate) trait Plugin {
     /// Once per query, before the first attempt: may rewrite the query packet.
-    fn on_start(&self, _cx: &Ctx, _payload: &mut Vec<u8>) {}
+    fn on_start(&self, _cx: &Ctx, _payload: &mut crate::mem::ByteBuf) {}
 
     /// Before each send, on that send's copy of the packet. An error ends the
     /// query with that status.
-    fn on_send(&self, _cx: &Ctx, _wire: &mut Vec<u8>) -> Result<(), c_int> {
+    fn on_send(&self, _cx: &Ctx, _wire: &mut crate::mem::ByteBuf) -> Result<(), c_int> {
         Ok(())
     }
 
@@ -80,7 +80,7 @@ pub(crate) trait Plugin {
 
     /// The decision step: may rewrite the query packet and claim the reply as
     /// an uncounted re-send.
-    fn on_reply(&self, _cx: &Ctx, _reply: Reply, _payload: &mut Vec<u8>) -> Option<Resend> {
+    fn on_reply(&self, _cx: &Ctx, _reply: Reply, _payload: &mut crate::mem::ByteBuf) -> Option<Resend> {
         None
     }
 
@@ -88,26 +88,3 @@ pub(crate) trait Plugin {
     fn on_servers_changed(&self, _servers: &[ServerId]) {}
 }
 
-/// The closed set of built-in plugins. Using an enum keeps the hot query path
-/// free of `Rc<dyn Plugin>` and matches the allocator-aware collection types.
-pub(crate) enum PluginImpl {
-    Edns(edns::EdnsPlugin),
-    Dns0x20(dns0x20::Dns0x20Plugin),
-}
-
-macro_rules! dispatch {
-    ($self:expr, $method:ident($($arg:expr),*)) => {
-        match $self {
-            Self::Edns(p) => p.$method($($arg),*),
-            Self::Dns0x20(p) => p.$method($($arg),*),
-        }
-    };
-}
-
-impl PluginImpl {
-    pub(crate) fn on_start(&self, cx: &Ctx, payload: &mut Vec<u8>) { dispatch!(self, on_start(cx, payload)) }
-    pub(crate) fn on_send(&self, cx: &Ctx, wire: &mut Vec<u8>) -> Result<(), c_int> { dispatch!(self, on_send(cx, wire)) }
-    pub(crate) fn on_receive(&self, cx: &Ctx, sent: &[u8], reply: &[u8]) -> ReceiveVerdict { dispatch!(self, on_receive(cx, sent, reply)) }
-    pub(crate) fn on_reply(&self, cx: &Ctx, reply: Reply<'_>, payload: &mut Vec<u8>) -> Option<Resend> { dispatch!(self, on_reply(cx, reply, payload)) }
-    pub(crate) fn on_servers_changed(&self, servers: &[ServerId]) { dispatch!(self, on_servers_changed(servers)) }
-}
