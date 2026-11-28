@@ -87,3 +87,27 @@ pub(crate) trait Plugin {
     /// The channel's server list changed to `servers`.
     fn on_servers_changed(&self, _servers: &[ServerId]) {}
 }
+
+/// The closed set of built-in plugins. Using an enum keeps the hot query path
+/// free of `Rc<dyn Plugin>` and matches the allocator-aware collection types.
+pub(crate) enum PluginImpl {
+    Edns(edns::EdnsPlugin),
+    Dns0x20(dns0x20::Dns0x20Plugin),
+}
+
+macro_rules! dispatch {
+    ($self:expr, $method:ident($($arg:expr),*)) => {
+        match $self {
+            Self::Edns(p) => p.$method($($arg),*),
+            Self::Dns0x20(p) => p.$method($($arg),*),
+        }
+    };
+}
+
+impl PluginImpl {
+    pub(crate) fn on_start(&self, cx: &Ctx, payload: &mut Vec<u8>) { dispatch!(self, on_start(cx, payload)) }
+    pub(crate) fn on_send(&self, cx: &Ctx, wire: &mut Vec<u8>) -> Result<(), c_int> { dispatch!(self, on_send(cx, wire)) }
+    pub(crate) fn on_receive(&self, cx: &Ctx, sent: &[u8], reply: &[u8]) -> ReceiveVerdict { dispatch!(self, on_receive(cx, sent, reply)) }
+    pub(crate) fn on_reply(&self, cx: &Ctx, reply: Reply<'_>, payload: &mut Vec<u8>) -> Option<Resend> { dispatch!(self, on_reply(cx, reply, payload)) }
+    pub(crate) fn on_servers_changed(&self, servers: &[ServerId]) { dispatch!(self, on_servers_changed(servers)) }
+}

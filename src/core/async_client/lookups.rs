@@ -177,7 +177,7 @@ impl AsyncClient {
         synthesize_edns: bool,
     ) -> Delivery
     where
-        F: Fn(&str) -> Result<BytesMut, AresError>,
+        F: Fn(&str) -> Result<Vec<u8>, AresError>,
     {
         if self.servers.is_empty() {
             return Delivery::Raw { result: Err(ARES_ENOSERVER), timeouts: 0 };

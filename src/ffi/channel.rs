@@ -13,6 +13,32 @@ use crate::ffi::event_thread::{self, EventThread};
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Condvar, Mutex};
 
+/// Format `server` on the stack and invoke the application's server-state
+/// callback. Lives in the FFI layer because core forbids `unsafe`.
+fn invoke_server_state(
+    callback: AresServerStateCallback,
+    arg: *mut libc::c_void,
+    server: std::net::SocketAddr,
+    ok: bool,
+    tcp: bool,
+) {
+    // `ip:port` / `[ip6%scope]:port` is at most 64 bytes: format it on the
+    // stack (no allocation per callback). The buffer starts zeroed and the
+    // last byte is never written, so the text is always NUL-terminated.
+    let mut buf = [0u8; 80];
+    {
+        let mut text = &mut buf[..79];
+        if std::io::Write::write_fmt(&mut text, format_args!("{server}")).is_err() {
+            return;
+        }
+    }
+    let flags = if tcp { ARES_SERV_STATE_TCP } else { ARES_SERV_STATE_UDP };
+    // SAFETY: `callback` and `arg` are what the application registered via
+    // ares_set_server_state_callback; `buf` is a NUL-terminated string that
+    // outlives the call.
+    unsafe { callback(buf.as_ptr().cast(), c_int::from(ok), flags, arg) };
+}
+
 /// The C-visible channel: core state plus the channel-level C callbacks.
 ///
 /// Every field is interior-mutable because a C callback may re-enter the
@@ -276,26 +302,10 @@ impl ChannelData {
     /// succeeds or fails; the callback may re-enter the channel.
     fn install_server_state_hook(&self) {
         let arg = self.server_state_callback_arg.get();
-        let hook = self.server_state_callback.get().map(|cb| -> ServerStateHook {
-            std::rc::Rc::new(move |server: std::net::SocketAddr, ok: bool, tcp: bool| {
-                // `ip:port` / `[ip6%scope]:port` is at most 64 bytes: format it
-                // on the stack (no allocation per callback). The buffer starts
-                // zeroed and the last byte is never written, so the text is
-                // always NUL-terminated.
-                let mut buf = [0u8; 80];
-                {
-                    let mut text = &mut buf[..79];
-                    if std::io::Write::write_fmt(&mut text, format_args!("{server}")).is_err() {
-                        return;
-                    }
-                }
-                let flags = if tcp { ARES_SERV_STATE_TCP } else { ARES_SERV_STATE_UDP };
-                // SAFETY: `cb` and `arg` are what the application registered via
-                // ares_set_server_state_callback; `buf` is a NUL-terminated
-                // string that outlives the call.
-                unsafe { cb(buf.as_ptr().cast(), c_int::from(ok), flags, arg) };
-            })
-        });
+        let hook = self
+            .server_state_callback
+            .get()
+            .map(|callback| ServerStateHook { callback, arg, invoke: invoke_server_state });
         *self.state.borrow().shared.server_state_hook.borrow_mut() = hook;
     }
 }

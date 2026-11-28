@@ -7,8 +7,6 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use bytes::BytesMut;
-
 use crate::core::async_client::ChannelShared;
 use rand::Rng;
 
@@ -70,7 +68,7 @@ impl Drop for QidLease {
 /// A query packet stamped with its reserved id; the id stays reserved for as
 /// long as this (or the request that consumes it) lives.
 pub(crate) struct ReservedQuery {
-    pub payload: BytesMut,
+    pub payload: Vec<u8>,
     pub lease: QidLease,
 }
 

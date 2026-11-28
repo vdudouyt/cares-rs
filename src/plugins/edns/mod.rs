@@ -15,8 +15,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_int;
 
-use bytes::BytesMut;
-
 use self::wire::{CookieVerdict, ServerCookie, EDNS_PACKETSZ};
 use super::{Ctx, Plugin, Reply, Resend, ReceiveVerdict};
 use crate::core::async_client::AsyncClient;
@@ -45,7 +43,7 @@ impl AsyncClient {
     }
 
     /// Append the channel's EDNS OPT (ARES_FLAG_EDNS) unless the query has one.
-    pub(crate) fn with_edns(&self, payload: BytesMut) -> Result<BytesMut, AresError> {
+    pub(crate) fn with_edns(&self, payload: Vec<u8>) -> Result<Vec<u8>, AresError> {
         if wire::has_opt(&payload) {
             return Ok(payload);
         }
@@ -55,7 +53,7 @@ impl AsyncClient {
         if !wire::append_opt(&mut buf, size) {
             return Err(ARES_EFORMERR.into());
         }
-        Ok(BytesMut::from(buf.as_slice()))
+        Ok(buf)
     }
 }
 

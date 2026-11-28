@@ -5,6 +5,7 @@
 use super::*;
 use crate::plugins::dns0x20::Dns0x20Plugin;
 use crate::plugins::edns::EdnsPlugin;
+use crate::plugins::PluginImpl;
 
 impl AsyncClient {
     /// A fresh channel from the system config (resolv.conf + env overrides).
@@ -184,8 +185,8 @@ impl AsyncClient {
         };
         // Run order matters: 0x20 drops case-mismatched replies before EDNS
         // validates (and updates) the server's cookie state.
-        client.add_plugin(Dns0x20Plugin::new());
-        client.add_plugin(EdnsPlugin::new());
+        client.add_plugin(PluginImpl::Dns0x20(Dns0x20Plugin::new()));
+        client.add_plugin(PluginImpl::Edns(EdnsPlugin::new()));
         client.servers_changed();
         client
     }
@@ -197,7 +198,7 @@ impl AsyncClient {
     }
 
     /// Register a query plugin; plugins run in registration order.
-    pub(crate) fn add_plugin(&mut self, plugin: impl Plugin + 'static) {
+    pub(crate) fn add_plugin(&mut self, plugin: PluginImpl) {
         self.plugins.push(Rc::new(plugin));
     }
 

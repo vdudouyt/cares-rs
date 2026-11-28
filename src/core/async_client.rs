@@ -24,7 +24,7 @@ pub(crate) use lookups::*;
 pub(crate) use packet::*;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::ffi::{c_int, CString};
+use std::ffi::{c_int, c_void, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
@@ -32,7 +32,6 @@ use std::task::Poll;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, BytesMut};
 use futures_util::{select_biased, FutureExt};
 use rand::Rng;
 
@@ -50,7 +49,7 @@ use crate::core::lookup::{
 };
 use crate::core::dns_record::{ares_dns_record_t, class_isvalid, parse_record, rec_type_isvalid, write_record};
 use crate::plugins::edns::wire::EDNS_PACKETSZ;
-use crate::plugins::{Ctx, Plugin, Reply, Resend, ReceiveVerdict};
+use crate::plugins::{Ctx, PluginImpl, Reply, Resend, ReceiveVerdict};
 use crate::core::packets::AddrRecord;
 use crate::core::nameinfo::{
     assemble_nameinfo, format_ip_with_scope, get_service_string, nameinfo_from_hostname, AddrInfo, NameinfoReply,
@@ -109,7 +108,7 @@ pub(crate) struct AsyncClient {
     pub shared: Rc<ChannelShared>,
     /// The registered query plugins ([`AsyncClient::add_plugin`]), in run
     /// order; shared by every lookup copy.
-    plugins: Vec<Rc<dyn Plugin>>,
+    plugins: Vec<Rc<PluginImpl>>,
     pub sortlist: Vec<SortlistEntry>,
     pub flags: i32,
     /// `ARES_OPT_EDNSPSZ` kept full-width until query construction, where
@@ -269,16 +268,29 @@ impl AsyncClient {
     /// (`ares_get_server_addr`); the transport is `tcp`. A server no longer in
     /// the list (it changed under the query) is not reported.
     fn fire_server_state_callbacks(&self, server: ServerId, ok: bool, tcp: bool) {
-        let hook = self.shared.server_state_hook.borrow().clone();
+        let hook = *self.shared.server_state_hook.borrow();
         let Some(hook) = hook else { return };
         if self.servers.contains(&server) {
-            hook(server.udp_addr(), ok, tcp);
+            hook.call(server.udp_addr(), ok, tcp);
         }
     }
 }
 
-/// The server-state callback as core sees it: `(server address, ok, tcp)`.
-pub(crate) type ServerStateHook = Rc<dyn Fn(SocketAddr, bool, bool)>;
+/// The server-state callback as core sees it: a plain C callback plus its
+/// opaque argument. A `Copy` struct avoids a trait object and is ready for
+/// allocator-aware `Rc` once the channel moves to `fallible_collections2`.
+#[derive(Clone, Copy)]
+pub(crate) struct ServerStateHook {
+    pub(crate) callback: crate::ffi::AresServerStateCallback,
+    pub(crate) arg: *mut c_void,
+    pub(crate) invoke: fn(crate::ffi::AresServerStateCallback, *mut c_void, SocketAddr, bool, bool),
+}
+
+impl ServerStateHook {
+    pub(crate) fn call(&self, server: SocketAddr, ok: bool, tcp: bool) {
+        (self.invoke)(self.callback, self.arg, server, ok, tcp);
+    }
+}
 
 /// A hostent lifecycle's result plus its timeout count, for `ares_host_callback`.
 pub(crate) type HostReply = (Result<Hostent, AresError>, c_int);

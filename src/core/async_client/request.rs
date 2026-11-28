@@ -51,7 +51,7 @@ impl AsyncClient {
             return;
         }
         let Some(server) = self.shared.health.borrow().pick_probe(q.opts.failover_delay, q.server) else { return };
-        let Ok(query) = self.reserve(BytesMut::from(&q.payload[..])) else { return };
+        let Ok(query) = self.reserve(q.payload.clone()) else { return };
         self.shared.health.borrow_mut().set_probing(server, true);
         let probe = Probe { query: Some(query), server, shared: self.shared.clone() };
         let _ = self.rt.spawn(self.copy().probe(probe), |_| {});
@@ -577,7 +577,7 @@ mod tests {
         };
         let client = AsyncClient::build(config, Rc::new(TestFactory), 53, 53, Runtime::default());
 
-        let payload = || BytesMut::from(&[0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]);
+        let payload = || vec![0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let first = client.reserve(payload()).expect("first reserve");
         let second = client.reserve(payload()).expect("second reserve");
         assert_ne!(first.qid(), second.qid());

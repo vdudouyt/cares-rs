@@ -1,8 +1,6 @@
 use std::borrow::Cow;
 use arrayvec::ArrayVec;
 use std::net::IpAddr;
-#[cfg(test)]
-use bytes::BufMut;
 
 use crate::core::dns_record::push_escaped_label;
 
@@ -84,13 +82,10 @@ impl DnsHeader {
     }
 
     #[cfg(test)]
-    pub fn write<B: BufMut>(&self, b: &mut B) {
-        b.put_u16(self.transaction_id);
-        b.put_u16(self.flags);
-        b.put_u16(self.qdcount);
-        b.put_u16(self.ancount);
-        b.put_u16(self.nscount);
-        b.put_u16(self.arcount);
+    pub fn write(&self, b: &mut Vec<u8>) {
+        for value in [self.transaction_id, self.flags, self.qdcount, self.ancount, self.nscount, self.arcount] {
+            b.extend_from_slice(&value.to_be_bytes());
+        }
     }
 }
 
@@ -117,14 +112,14 @@ impl<'a> DnsQuery<'a> {
         Some(DnsQuery { name: label.name, qtype, qclass })
     }
     #[cfg(test)]
-    pub fn write<B: BufMut>(&self, b: &mut B) {
+    pub fn write(&self, b: &mut Vec<u8>) {
         for label in &self.name {
-            b.put_u8(label.len() as u8);
-            b.put_slice(label);
+            b.push(label.len() as u8);
+            b.extend_from_slice(label);
         }
-        b.put_u8(0);
-        b.put_u16(self.qtype);
-        b.put_u16(self.qclass);
+        b.push(0);
+        b.extend_from_slice(&self.qtype.to_be_bytes());
+        b.extend_from_slice(&self.qclass.to_be_bytes());
     }
 }
 
@@ -292,7 +287,7 @@ impl<'a> DnsFrame<'a> {
         }
         Some(DnsFrame { transaction_id: header.transaction_id, flags: header.flags, queries, answers })
     }
-    pub fn write<B: BufMut>(&self, b: &mut B) {
+    pub fn write(&self, b: &mut Vec<u8>) {
         let header = DnsHeader {
             transaction_id: self.transaction_id,
             flags: self.flags,

@@ -32,13 +32,13 @@ impl AsyncClient {
         if no_servers(self) {
             return Err(ARES_ENOSERVER.into());
         }
-        self.reserve(BytesMut::from(query_buf))
+        self.reserve(query_buf.to_vec())
     }
 
     /// Reserve a channel-unique transaction id (upstream `generate_unique_qid`)
     /// and stamp it on `payload`; it stays reserved until the query ends.
     /// `ARES_ENOMEM` when all 65536 ids are in flight.
-    pub(crate) fn reserve(&self, mut payload: BytesMut) -> Result<ReservedQuery, AresError> {
+    pub(crate) fn reserve(&self, mut payload: Vec<u8>) -> Result<ReservedQuery, AresError> {
         if payload.len() < 2 {
             return Err(ARES_EBADQUERY.into());
         }
@@ -49,9 +49,9 @@ impl AsyncClient {
 }
 
 /// Wrap a DNS payload in the 2-byte big-endian length prefix (RFC 1035 §4.2.2).
-pub(super) fn frame_tcp(payload: &[u8]) -> BytesMut {
-    let mut framed = BytesMut::with_capacity(2 + payload.len());
-    framed.put_u16(payload.len() as u16);
+pub(super) fn frame_tcp(payload: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(2 + payload.len());
+    framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     framed.extend_from_slice(payload);
     framed
 }
@@ -76,21 +76,19 @@ pub(crate) fn dns_query_payload(
     qtype: u32,
     qclass: u32,
     rd: bool,
-) -> Result<BytesMut, AresError> {
+) -> Result<Vec<u8>, AresError> {
     let transaction_id = rand::thread_rng().r#gen::<u16>();
-    let packet = build_query(name, qclass, qtype, transaction_id, rd, 0)?;
-    Ok(BytesMut::from(packet.as_slice()))
+    build_query(name, qclass, qtype, transaction_id, rd, 0)
 }
 
 /// Duplicate a caller-supplied record via serialize/parse, replace query[0]'s
 /// name, and stamp a fresh id.
-pub(super) fn payload_from_template(template: &ares_dns_record_t, name: &str) -> Result<BytesMut, AresError> {
+pub(super) fn payload_from_template(template: &ares_dns_record_t, name: &str) -> Result<Vec<u8>, AresError> {
     let wire = write_record(template)?;
     let mut rec = parse_record(&wire, 0)?;
     rec.query_set_name(0, name)?;
     rec.set_id(rand::thread_rng().r#gen::<u16>());
-    let out = write_record(&rec)?;
-    Ok(BytesMut::from(out.as_slice()))
+    write_record(&rec)
 }
 
 /// The pure body of ares_create_query/ares_mkquery: escaped-name analysis, RFC
