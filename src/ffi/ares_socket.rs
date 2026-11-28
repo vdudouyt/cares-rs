@@ -618,7 +618,7 @@ impl CSocketFactory {
                 );
             }
         }
-        Ok(sock)
+        Ok(crate::mem::rc_socket_rc(sock))
     }
 
     /// Apply buffer/device/local-address settings; a legacy custom table owns its

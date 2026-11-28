@@ -259,9 +259,13 @@ impl AsyncClient {
             let timer = self.rt.timer_at(deadline);
             match recv_reply(&mut conn, timer).await {
                 Ok(buf) => {
-                    // Not this query's response (wrong id), or a plugin drops
-                    // it as stray or spoofed: keep listening.
-                    if !qid_matches(&buf, &q.payload, false) {
+                    // Not this query's response (wrong id or question), or a
+                    // plugin drops it as stray/spoofed: keep listening. A
+                    // malformed question is not a mismatch; response parsing
+                    // then reports EBADRESP rather than timing out.
+                    if !qid_matches(&buf, &q.payload, false)
+                        || same_questions(&buf, &wire, false) == Some(false)
+                    {
                         continue;
                     }
                     let verdict = self
@@ -556,10 +560,10 @@ mod tests {
     struct TestFactory;
     impl SocketFactory for TestFactory {
         fn create_udp(&self, _bind: SocketAddr) -> io::Result<Rc<dyn crate::async_runtime::socket::Socket>> {
-            Ok(crate::mem::rc(TestSock))
+            Ok(crate::mem::rc_socket(TestSock))
         }
         fn create_tcp(&self, _bind: SocketAddr) -> io::Result<Rc<dyn crate::async_runtime::socket::Socket>> {
-            Ok(crate::mem::rc(TestSock))
+            Ok(crate::mem::rc_socket(TestSock))
         }
     }
 
@@ -571,7 +575,7 @@ mod tests {
             nameservers: vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), None)],
             ..SysConfig::default()
         };
-        let client = AsyncClient::build(config, crate::mem::rc(TestFactory), 53, 53, Runtime::default());
+        let client = AsyncClient::build(config, crate::mem::rc_factory(TestFactory), 53, 53, Runtime::default());
 
         let payload = || ByteBuf::from([0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let first = client.reserve(payload()).expect("first reserve");

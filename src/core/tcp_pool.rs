@@ -238,7 +238,7 @@ mod tests {
     /// `release` frees only its own query's slot.
     #[test]
     fn release_frees_only_its_slot() {
-        let mut tc = TcpConn { sock: Runtime::new().register_socket(crate::mem::rc(DummySock)), rbuf: ByteBuf::new(), inbox: HashMap::new() };
+        let mut tc = TcpConn { sock: Runtime::new().register_socket(crate::mem::rc_socket(DummySock)), rbuf: ByteBuf::new(), inbox: HashMap::new() };
         tc.register_query(7);
         tc.register_query(9);
         assert!(tc.has_waiter(7) && tc.has_waiter(9));

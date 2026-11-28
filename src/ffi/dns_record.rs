@@ -237,7 +237,7 @@ pub unsafe extern "C" fn ares_dns_record_create(
 #[no_mangle]
 pub unsafe extern "C" fn ares_dns_record_destroy(dnsrec: *mut ares_dns_record_t) {
     if !dnsrec.is_null() {
-        let _ = unsafe { Box::from_raw_in(dnsrec, crate::mem::CaresAllocator) };
+        unsafe { crate::mem::drop_box(dnsrec) };
     }
 }
 
@@ -245,7 +245,7 @@ pub(crate) fn record_into_raw(rec: ares_dns_record_t) -> Result<*mut ares_dns_re
     // Transfer ownership to the C handle. `ares_dns_record_destroy` restores
     // this Box with the same allocator; no Rust reference escapes this call.
     // Box::into_raw only accepts the global allocator; use our own leak.
-    Ok(Box::leak(crate::mem::boxed(rec)?))
+    Ok(crate::mem::into_raw(crate::mem::boxed(rec)?))
 }
 
 /// Duplicate a DNS record via serialize/parse round-trip.

@@ -515,7 +515,7 @@ mod tests {
                 cancelled.set(cancelled.get() + 1);
             }).unwrap();
 
-            let sock = rt.register_socket(crate::mem::rc(TestSocket));
+            let sock = rt.register_socket(crate::mem::rc_socket(TestSocket));
             let socket = Rc::downgrade(&sock);
             let received = crate::mem::rc(Cell::new(None));
             let result = received.clone();
@@ -567,7 +567,7 @@ mod tests {
     fn dropping_runtime_releases_pending_tasks_and_their_io_state() {
         let rt = Runtime::new();
         let reactor = Rc::downgrade(&rt.reactor);
-        let sock = rt.register_socket(crate::mem::rc(TestSocket));
+        let sock = rt.register_socket(crate::mem::rc_socket(TestSocket));
         let socket = Rc::downgrade(&sock);
         let timer = rt.timer_at(Instant::now() + Duration::from_secs(60));
         rt.spawn(async move {

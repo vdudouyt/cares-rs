@@ -20,7 +20,7 @@ impl<E> Task<E> {
     where F: Future + 'static, C: FnOnce(Result<F::Output, E>) + 'static {
         let Ok(storage) = super::boxed(MaybeUninit::uninit()) else { return Err(callback); };
         let data = super::initialize(storage, Data { future, output: None, callback: Some(callback) });
-        let ptr = NonNull::from(Box::leak(data)).cast();
+        let ptr = unsafe { NonNull::new_unchecked(super::into_raw(data)) }.cast();
         Ok(Self { ptr, poll: poll::<F, C>, finish: finish::<F, C, E>, destroy: destroy::<F, C> })
     }
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> bool {

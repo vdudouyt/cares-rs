@@ -6,9 +6,8 @@ rust-version = "1.101"
 
 [dependencies]
 arrayvec = "0.7"
-allocator-api2 = "0.2"
+fallible-collections2 = { path = "../fallible-collections2" }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await", "async-await-macro"] }
-hashbrown = { version = "0.16", default-features = false, features = ["allocator-api2"] }
 libc = "0.2.175"
 rand = "0.8.0"
 rustix = { version = "1", default-features = false, features = ["std", "event", "net", "pipe", "use-libc"] }

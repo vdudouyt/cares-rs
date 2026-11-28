@@ -196,7 +196,7 @@ impl AsyncClient {
 
     /// Register a query plugin; plugins run in registration order.
     pub(crate) fn add_plugin(&mut self, plugin: impl Plugin + 'static) {
-        self.plugins.push(crate::mem::rc(plugin));
+        self.plugins.push(crate::mem::rc_plugin(plugin));
     }
 
     /// The hosts table as a shared `Rc`, lazily loaded once. An empty
@@ -588,7 +588,7 @@ mod tests {
     }
 
     pub(super) fn noop_factory() -> Rc<dyn SocketFactory> {
-        crate::mem::rc(NoopFactory)
+        crate::mem::rc_factory(NoopFactory)
     }
 
     #[test]

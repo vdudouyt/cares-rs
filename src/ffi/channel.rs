@@ -75,7 +75,7 @@ impl ChannelData {
         let socket_factory = crate::mem::rc((**self.socket_factory.borrow()).clone());
         let rt = Runtime::default();
         let mut state = self.state.borrow().duplicate(rt.handle());
-        state.set_socket_factory(socket_factory.clone());
+        state.set_socket_factory(crate::mem::rc_factory_rc(socket_factory.clone()));
         let dup = ChannelData {
             state: RefCell::new(state),
             socket_factory: RefCell::new(socket_factory),
@@ -129,7 +129,11 @@ impl ChannelData {
     pub(crate) fn new_unfinalized(resolvconf: Option<&str>) -> Self {
         let factory = crate::mem::rc(CSocketFactory::default());
         let rt = Runtime::default();
-        let state = AsyncClient::from_sysconfig_path(factory.clone(), resolvconf, rt.handle());
+        let state = AsyncClient::from_sysconfig_path(
+            crate::mem::rc_factory_rc(factory.clone()),
+            resolvconf,
+            rt.handle(),
+        );
         ChannelData::new(state, factory, rt)
     }
 
@@ -141,7 +145,9 @@ impl ChannelData {
 
     /// Install a rebuilt factory, keeping the concrete handle and core `Rc` in sync.
     pub(crate) fn apply_socket_factory(&self, factory: crate::mem::Rc<CSocketFactory>) {
-        self.state.borrow_mut().set_socket_factory(factory.clone());
+        self.state
+            .borrow_mut()
+            .set_socket_factory(crate::mem::rc_factory_rc(factory.clone()));
         *self.socket_factory.borrow_mut() = factory;
     }
 
@@ -280,7 +286,7 @@ impl ChannelData {
     fn install_server_state_hook(&self) {
         let arg = self.server_state_callback_arg.get();
         let hook = self.server_state_callback.get().map(|cb| -> ServerStateHook {
-            crate::mem::rc(move |server: std::net::SocketAddr, ok: bool, tcp: bool| {
+            unsafe { crate::mem::rc_unsize(crate::mem::rc(move |server: std::net::SocketAddr, ok: bool, tcp: bool| {
                 // `ip:port` / `[ip6%scope]:port` is at most 64 bytes: format it
                 // on the stack (no allocation per callback). The buffer starts
                 // zeroed and the last byte is never written, so the text is
@@ -297,7 +303,7 @@ impl ChannelData {
                 // ares_set_server_state_callback; `buf` is a NUL-terminated
                 // string that outlives the call.
                 unsafe { cb(buf.as_ptr().cast(), c_int::from(ok), flags, arg) };
-            })
+            }), |p| p as *const dyn Fn(std::net::SocketAddr, bool, bool)) }
         });
         *self.state.borrow().shared.server_state_hook.borrow_mut() = hook;
     }
@@ -622,23 +628,23 @@ fn set_servers_csv_str(channeldata: &ChannelData, s: &str) -> c_int {
     // table without an if-name adapter) is skipped, keeping the rest of the
     // list, matching c-ares.
     let mut specs = Vec::with_capacity(parsed.len());
-    {
-        let factory = channeldata.socket_factory.borrow();
-        for entry in parsed.into_iter() {
-            let scope_id = match entry.iface.as_deref() {
-                Some(iface) => match factory.if_nametoindex(iface) {
-                    Some(index) => index,
-                    None => continue,
-                },
-                None => 0,
-            };
-            specs.push(ServerSpec {
-                ip: entry.ip,
-                udp_port: entry.port,
-                tcp_port: entry.port,
-                scope_id,
-            });
-        }
+    // Clone the handle: the adapter callback may re-enter and replace the
+    // factory, so no RefCell borrow may span it.
+    let factory = channeldata.socket_factory.borrow().clone();
+    for entry in parsed.into_iter() {
+        let scope_id = match entry.iface.as_deref() {
+            Some(iface) => match factory.if_nametoindex(iface) {
+                Some(index) => index,
+                None => continue,
+            },
+            None => 0,
+        };
+        specs.push(ServerSpec {
+            ip: entry.ip,
+            udp_port: entry.port,
+            tcp_port: entry.port,
+            scope_id,
+        });
     }
     channeldata.state.borrow_mut().install_csv_servers(specs);
     ARES_SUCCESS
@@ -760,12 +766,12 @@ pub unsafe extern "C" fn ares_get_servers_csv(channel: *const ChannelData) -> *m
 
 fn servers_csv(channeldata: &ChannelData) -> Option<crate::mem::FallibleString> {
     use std::fmt::Write;
-    let state = channeldata.state.borrow();
-    // Prefer the adapter-provided interface name for a scoped IPv6 entry, and
-    // fall back to the numeric index when no `aif_indextoname` is available.
-    let factory = channeldata.socket_factory.borrow();
+    // Snapshot the list and clone the factory handle before either the state or
+    // factory RefCell could be borrowed across a re-entrant adapter callback.
+    let servers: Vec<_> = channeldata.state.borrow().server_list().collect();
+    let factory = channeldata.socket_factory.borrow().clone();
     let mut csv = crate::mem::FallibleString::new();
-    for (i, (ip, udp_port, _tcp_port, scope)) in state.server_list().enumerate() {
+    for (i, (ip, udp_port, _tcp_port, scope)) in servers.into_iter().enumerate() {
         if i != 0 { csv.push_str(",").ok()?; }
         match ip {
             IpAddr::V6(_) if scope != 0 => {

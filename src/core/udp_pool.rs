@@ -364,7 +364,7 @@ mod tests {
     use std::net::SocketAddr;
 
     fn sock(s: impl Socket + 'static) -> Rc<AsyncSocket> {
-        Runtime::new().register_socket(crate::mem::rc(s))
+        Runtime::new().register_socket(crate::mem::rc_socket(s))
     }
 
     /// A waker that records whether it fired.

@@ -90,5 +90,5 @@ pub(crate) fn create(kind: SocketKind, bind: SocketAddr) -> io::Result<Rc<dyn So
             SystemSocket::Tcp(stream)
         }
     };
-    Ok(crate::mem::rc(socket))
+    Ok(crate::mem::rc_socket(socket))
 }

@@ -1,22 +1,22 @@
-//! Library-local allocation. Never installs a process-wide Rust allocator.
+//! Library-local allocation built on `fallible_collections2`.
 //!
-//! `CaresAllocator` routes vectors, strings, boxes, hash tables and shared
-//! pointers through the callbacks registered by `ares_library_init_mem`.
-//! Rust-owned blocks remember their callbacks, so an allocation is always freed
-//! with the matching free function. Raw C buffers use the registered
-//! malloc/free pair directly, including caller-allocated options arrays.
+//! Every container stores the [`Alloc`] it was created with, so a block is
+//! always freed through the callbacks that allocated it. `ares_library_init_mem`
+//! changes the default used by *new* containers; existing containers keep their
+//! original allocator.
 //!
-//! Most resolver code uses the infallible `Vec`/`String`/`Rc` types. The C API
-//! uses `FallibleVec`/`FallibleString`/`boxed` where allocation failure must
-//! become `ARES_ENOMEM` instead of aborting.
-use std::alloc::{AllocError, Allocator, AllocatorClone, Layout};
+//! Resolver code uses the infallible `Vec`/`String`/`Rc` wrappers (an allocation
+//! failure aborts, like std). The C boundary uses `FallibleVec`/`FallibleString`
+//! and `boxed` so OOM becomes `ARES_ENOMEM`.
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 
+use fallible_collections2 as fc;
+
+mod containers;
 mod task;
 mod waker;
-mod containers;
 pub(crate) use containers::{HashMap, HashSet};
 pub(crate) use task::Task;
 pub(crate) use waker::ReadyFlag;
@@ -26,11 +26,32 @@ pub(crate) type Free = unsafe extern "C" fn(*mut c_void);
 pub(crate) type Realloc = unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void;
 
 #[derive(Clone, Copy)]
-struct Hooks { malloc: Malloc, free: Free, realloc: Realloc }
-const SYSTEM: Hooks = Hooks { malloc: libc::malloc, free: libc::free, realloc: libc::realloc };
+struct Hooks {
+    malloc: Malloc,
+    realloc: Realloc,
+    free: Free,
+}
+
+const SYSTEM: Hooks = Hooks { malloc: libc::malloc, realloc: libc::realloc, free: libc::free };
 static LIBRARY: Mutex<(usize, Hooks)> = Mutex::new((0, SYSTEM));
 
-fn hooks() -> Hooks { LIBRARY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 }
+fn hooks() -> Hooks {
+    LIBRARY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1
+}
+
+fn alloc() -> fc::Alloc {
+    let h = hooks();
+    fc::Alloc::new(h.malloc, h.realloc, h.free)
+}
+
+#[cold]
+fn oom() -> ! {
+    std::process::abort()
+}
+
+fn reserve<T>(r: Result<T, fc::ReserveError>) -> T {
+    r.unwrap_or_else(|_| oom())
+}
 
 pub(crate) fn init(malloc: Option<Malloc>, free: Option<Free>, realloc: Option<Realloc>) {
     let mut state = LIBRARY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -48,119 +69,119 @@ pub(crate) fn cleanup() {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Header { base: *mut u8, hooks: Hooks }
-
-// Header alignment also makes all header reads/writes aligned, even for bytes.
-fn allocation_layout(layout: Layout) -> Result<(Layout, usize), AllocError> {
-    let align = layout.align().max(align_of::<Header>());
-    let size = layout.size().checked_add(size_of::<Header>())
-        .and_then(|n| n.checked_add(align - 1)).ok_or(AllocError)?;
-    Ok((Layout::from_size_align(size, align).map_err(|_| AllocError)?, align))
-}
-
-unsafe fn install_header(base: NonNull<u8>, align: usize, hooks: Hooks) -> NonNull<u8> {
-    let start = unsafe { base.as_ptr().add(size_of::<Header>()) };
-    let data = unsafe { start.add(start.align_offset(align)) };
-    unsafe { data.cast::<Header>().sub(1).write(Header { base: base.as_ptr(), hooks }) };
-    // data lies in the non-null allocation, after its header.
-    unsafe { NonNull::new_unchecked(data) }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CaresAllocator;
-
-// SAFETY: blocks carry their owning allocator; all instances are equivalent.
-// Allocation errors leave existing storage intact. No callback is invoked while
-// the library-state mutex is held (callbacks can reenter the library).
-unsafe impl AllocatorClone for CaresAllocator {}
-
-unsafe impl Allocator for CaresAllocator {
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let (total, align) = allocation_layout(layout)?;
-        let hooks = hooks();
-        let base = NonNull::new(unsafe { (hooks.malloc)(total.size()).cast::<u8>() }).ok_or(AllocError)?;
-        let data = unsafe { install_header(base, align, hooks) };
-        Ok(NonNull::slice_from_raw_parts(data, layout.size()))
-    }
-
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, _: Layout) {
-        let header = unsafe { ptr.as_ptr().cast::<Header>().sub(1).read() };
-        unsafe { (header.hooks.free)(header.base.cast()) };
-    }
-
-    unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let header = unsafe { ptr.as_ptr().cast::<Header>().sub(1).read() };
-        let offset = unsafe { ptr.as_ptr().offset_from(header.base) } as usize;
-        let (total, align) = allocation_layout(new)?;
-        // Preserve the old payload even if the new alignment is smaller.
-        let size = total.size().max(offset.checked_add(old.size()).ok_or(AllocError)?);
-        if size > isize::MAX as usize { return Err(AllocError); }
-        let base = NonNull::new(unsafe { (header.hooks.realloc)(header.base.cast(), size).cast::<u8>() })
-            .ok_or(AllocError)?;
-        let start = unsafe { base.as_ptr().add(size_of::<Header>()) };
-        let data = unsafe { start.add(start.align_offset(align)) };
-        // Realloc may move the block, changing its alignment padding. Move the
-        // payload before installing the header, which can overlap its old bytes.
-        unsafe { ptr::copy(base.as_ptr().add(offset), data, old.size()) };
-        let data = unsafe { install_header(base, align, header.hooks) };
-        Ok(NonNull::slice_from_raw_parts(data, new.size()))
-    }
-}
-
 pub(crate) fn malloc(size: usize) -> *mut c_void {
     if size == 0 || size > isize::MAX as usize { return ptr::null_mut(); }
     unsafe { (hooks().malloc)(size) }
 }
 
-/// `ptr` is null or a live C allocation compatible with the registered free
-/// callback. As upstream, exported C buffers must be freed before cleanup.
 pub(crate) unsafe fn free(ptr: *mut c_void) {
     if !ptr.is_null() {
         unsafe { (hooks().free)(ptr) };
     }
 }
 
-pub(crate) type Owned<T> = Box<T, CaresAllocator>;
-pub type Rc<T> = std::rc::Rc<T, CaresAllocator>;
-pub type Weak<T> = std::rc::Weak<T, CaresAllocator>;
+pub(crate) type Owned<T> = fc::Box<T>;
+pub type Rc<T> = fc::Rc<T>;
+pub type Weak<T> = fc::Weak<T>;
 
-pub fn rc<T>(value: T) -> Rc<T> { Rc::new_in(value, CaresAllocator) }
+pub fn rc<T>(value: T) -> Rc<T> {
+    Rc::new_in(value, alloc()).unwrap_or_else(|_| oom())
+}
 
-/// Box value like std's `Box::new`; allocation failure aborts.
+/// Coerce a sized `Rc<T>` to an unsized `Rc<U>` while preserving its allocator.
+pub(crate) unsafe fn rc_unsize<T, U: ?Sized>(
+    rc: Rc<T>,
+    coerce: impl FnOnce(*const T) -> *const U,
+) -> Rc<U> {
+    let (ptr, a) = Rc::into_raw_with_allocator(rc);
+    unsafe { Rc::from_raw_in(coerce(ptr), a) }
+}
+
+/// Coerce a sized box to an unsized box while preserving its allocator.
+pub(crate) unsafe fn box_unsize<T, U: ?Sized>(
+    value: Owned<T>,
+    coerce: impl FnOnce(*mut T) -> *mut U,
+) -> Owned<U> {
+    let (ptr, a) = fc::Box::into_raw_with_allocator(value);
+    unsafe { fc::Box::from_raw_in(coerce(ptr), a) }
+}
+
+pub(crate) fn rc_socket_rc<T>(value: Rc<T>) -> Rc<dyn crate::async_runtime::socket::Socket>
+where T: crate::async_runtime::socket::Socket + 'static {
+    unsafe { rc_unsize(value, |p| p as *const dyn crate::async_runtime::socket::Socket) }
+}
+
+pub(crate) fn rc_socket<T>(value: T) -> Rc<dyn crate::async_runtime::socket::Socket>
+where T: crate::async_runtime::socket::Socket + 'static {
+    rc_socket_rc(rc(value))
+}
+
+pub(crate) fn rc_factory<T>(value: T) -> Rc<dyn crate::async_runtime::socket::SocketFactory>
+where T: crate::async_runtime::socket::SocketFactory + 'static {
+    rc_factory_rc(rc(value))
+}
+
+pub(crate) fn rc_factory_rc<T>(value: Rc<T>) -> Rc<dyn crate::async_runtime::socket::SocketFactory>
+where T: crate::async_runtime::socket::SocketFactory + 'static {
+    unsafe { rc_unsize(value, |p| p as *const dyn crate::async_runtime::socket::SocketFactory) }
+}
+
+pub(crate) fn rc_plugin<T>(value: T) -> Rc<dyn crate::plugins::Plugin>
+where T: crate::plugins::Plugin + 'static {
+    unsafe { rc_unsize(rc(value), |p| p as *const dyn crate::plugins::Plugin) }
+}
+
 pub(crate) fn boxed_infallible<T>(value: T) -> Owned<T> {
-    Box::new_in(value, CaresAllocator)
+    fc::Box::new_in(value, alloc()).unwrap_or_else(|_| oom())
 }
 
 pub(crate) fn boxed<T>(value: T) -> Result<Owned<T>, NoMemory> {
-    let ptr = if size_of::<T>() == 0 { NonNull::dangling() } else {
-        CaresAllocator.allocate(Layout::new::<T>()).map_err(|_| NoMemory)?.cast::<T>()
-    };
-    unsafe {
-        ptr.as_ptr().write(value);
-        Ok(Box::from_raw_in(ptr.as_ptr(), CaresAllocator))
-    }
+    fc::Box::new_in(value, alloc()).map_err(|_| NoMemory)
 }
 
 /// Initialize already-admitted storage without moving a callback into a
-/// fallible operation. Dropping uninitialized storage never drops a T.
+/// fallible operation. Dropping uninitialized storage never drops a `T`.
 pub(crate) fn initialize<T>(storage: Owned<std::mem::MaybeUninit<T>>, value: T) -> Owned<T> {
-    let ptr = Box::leak(storage).write(value) as *mut T;
-    unsafe { Box::from_raw_in(ptr, CaresAllocator) }
+    let (ptr, a) = fc::Box::into_raw_with_allocator(storage);
+    unsafe {
+        ptr.cast::<T>().write(value);
+        fc::Box::from_raw_in(ptr.cast::<T>(), a)
+    }
 }
 
 /// Transfer a Box to an owning C handle. Pair with `drop_box`, never libc::free.
-pub(crate) fn into_raw<T: ?Sized>(value: Owned<T>) -> *mut T { Box::leak(value) }
+/// Allocator identity for raw pointers while they are owned by C. The box
+/// itself is gone, so the allocator has to travel beside the pointer.
+static RAW: Mutex<Option<std::collections::HashMap<usize, fc::Alloc>>> = Mutex::new(None);
 
-/// `ptr` is null or an owning pointer previously returned by `into_raw`.
-pub(crate) unsafe fn from_raw<T: ?Sized>(ptr: *mut T) -> Owned<T> {
-    // SAFETY: the caller passes a pointer from into_raw.
-    unsafe { Box::from_raw_in(ptr, CaresAllocator) }
+fn raw_key<T: ?Sized>(ptr: *mut T) -> usize {
+    ptr as *const () as usize
 }
 
-/// `ptr` is null or an owning pointer previously returned by `into_raw`.
+fn remember(ptr: usize, a: fc::Alloc) {
+    let mut state = RAW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.get_or_insert_with(std::collections::HashMap::new).insert(ptr, a);
+}
+
+fn recall(ptr: usize) -> fc::Alloc {
+    let mut state = RAW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.as_mut().and_then(|m| m.remove(&ptr)).unwrap_or_else(alloc)
+}
+
+pub(crate) fn into_raw<T: ?Sized>(value: Owned<T>) -> *mut T {
+    let (ptr, a) = fc::Box::into_raw_with_allocator(value);
+    remember(raw_key(ptr), a);
+    ptr
+}
+
+pub(crate) unsafe fn from_raw<T: ?Sized>(ptr: *mut T) -> Owned<T> {
+    unsafe { fc::Box::from_raw_in(ptr, recall(raw_key(ptr))) }
+}
+
 pub(crate) unsafe fn drop_box<T: ?Sized>(ptr: *mut T) {
-    if !ptr.is_null() { drop(unsafe { Box::from_raw_in(ptr, CaresAllocator) }); }
+    if !ptr.is_null() {
+        drop(unsafe { fc::Box::from_raw_in(ptr, recall(raw_key(ptr))) });
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -177,44 +198,43 @@ impl From<NoMemory> for std::io::Error {
 }
 
 /// A vector for operations that must report allocation failure to C callers.
-/// Only fallible growth is exposed.
 #[derive(Debug)]
-pub(crate) struct FallibleVec<T>(std::vec::Vec<T, CaresAllocator>);
+pub(crate) struct FallibleVec<T>(fc::Vec<T>);
 impl<T> Default for FallibleVec<T> { fn default() -> Self { Self::new() } }
 impl<T> FallibleVec<T> {
-    pub(crate) fn new() -> Self { Self(std::vec::Vec::new_in(CaresAllocator)) }
+    pub(crate) fn new() -> Self { Self(fc::Vec::new_in(alloc())) }
     pub(crate) fn reserve(&mut self, n: usize) -> Result<(), NoMemory> {
-        self.0.try_reserve(n).map_err(|_| NoMemory)
+        self.0.reserve(n).map_err(|_| NoMemory)
     }
     pub(crate) fn push(&mut self, value: T) -> Result<(), NoMemory> {
-        self.reserve(1)?;
-        self.0.push(value);
-        Ok(())
+        self.0.push(value).map_err(|_| NoMemory)
     }
     pub(crate) fn extend_from_slice(&mut self, data: &[T]) -> Result<(), NoMemory> where T: Copy {
-        self.reserve(data.len())?;
-        self.0.extend_from_slice(data);
-        Ok(())
+        self.0.extend_from_slice(data).map_err(|_| NoMemory)
     }
     pub(crate) fn copy_from(data: &[T]) -> Result<Self, NoMemory> where T: Copy {
-        let mut out = Self::new();
-        out.extend_from_slice(data)?;
-        Ok(out)
+        fc::Vec::from_slice_in(data, alloc()).map(Self).map_err(|_| NoMemory)
     }
-    pub(crate) fn swap_remove(&mut self, index: usize) -> T { self.0.swap_remove(index) }
-    pub(crate) fn remove(&mut self, index: usize) -> T { self.0.remove(index) }
+    pub(crate) fn swap_remove(&mut self, index: usize) -> T {
+        self.0.swap_remove(index).unwrap_or_else(|_| oom())
+    }
+    pub(crate) fn remove(&mut self, index: usize) -> T {
+        self.0.remove(index).unwrap_or_else(|_| oom())
+    }
     pub(crate) fn retain(&mut self, f: impl FnMut(&T) -> bool) { self.0.retain(f); }
-    pub(crate) fn as_slice(&self) -> &[T] { &self.0 }
+    pub(crate) fn as_slice(&self) -> &[T] { self.0.as_slice() }
 }
 impl<T> std::ops::Deref for FallibleVec<T> {
     type Target = [T];
-    fn deref(&self) -> &[T] { &self.0 }
+    fn deref(&self) -> &[T] { self.0.as_slice() }
 }
-impl<T> std::ops::DerefMut for FallibleVec<T> { fn deref_mut(&mut self) -> &mut [T] { &mut self.0 } }
+impl<T> std::ops::DerefMut for FallibleVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] { self.0.as_mut_slice() }
+}
 impl<T> IntoIterator for FallibleVec<T> {
     type Item = T;
-    type IntoIter = <std::vec::Vec<T, CaresAllocator> as IntoIterator>::IntoIter;
-    fn into_iter(self) -> Self::IntoIter { self.0.into_iter() }
+    type IntoIter = <fc::Vec<T> as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter { <fc::Vec<T> as IntoIterator>::into_iter(self.0) }
 }
 impl<'a, T> IntoIterator for &'a FallibleVec<T> {
     type Item = &'a T;
@@ -229,43 +249,92 @@ impl<'a, T> IntoIterator for &'a mut FallibleVec<T> {
 
 /// Ordinary collections use the c-ares callbacks without fallible plumbing.
 /// Like std's containers, an allocation failure aborts the process.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Vec<T>(std::vec::Vec<T, CaresAllocator>);
+pub struct Vec<T>(fc::Vec<T>);
 impl<T> Default for Vec<T> { fn default() -> Self { Self::new() } }
+impl<T: Clone> Clone for Vec<T> {
+    fn clone(&self) -> Self { reserve(self.0.clone_in(alloc())).into() }
+}
+impl<T> From<fc::Vec<T>> for Vec<T> { fn from(value: fc::Vec<T>) -> Self { Self(value) } }
 impl<T> Vec<T> {
-    pub(crate) fn new() -> Self { Self(std::vec::Vec::new_in(CaresAllocator)) }
-    pub(crate) fn with_capacity(n: usize) -> Self { Self(std::vec::Vec::with_capacity_in(n, CaresAllocator)) }
-    pub(crate) fn from_slice(data: &[T]) -> Self where T: Clone {
-        let mut out = Self::with_capacity(data.len());
-        out.0.extend_from_slice(data);
-        out
+    pub(crate) fn new() -> Self { Self(fc::Vec::new_in(alloc())) }
+    pub(crate) fn with_capacity(n: usize) -> Self {
+        Self(reserve(fc::Vec::with_capacity_in(n, alloc())))
     }
-    pub(crate) fn into_boxed_slice(self) -> Owned<[T]> { self.0.into_boxed_slice() }
-    /// Reclaim storage produced by `into_boxed_slice`/`into_raw` plus
-    /// `std::mem::forget`, e.g. a C null-terminated array.
+    pub(crate) fn from_slice(data: &[T]) -> Self where T: Clone {
+        Self(reserve(fc::Vec::from_slice_in(data, alloc())))
+    }
+    pub(crate) fn into_boxed_slice(self) -> Owned<[T]> {
+        reserve(self.0.into_boxed_slice())
+    }
     pub(crate) unsafe fn from_raw_parts(ptr: *mut T, len: usize, capacity: usize) -> Self {
-        Self(unsafe { std::vec::Vec::from_raw_parts_in(ptr, len, capacity, CaresAllocator) })
+        Self(unsafe { fc::Vec::from_raw_parts_in(ptr, len, capacity, alloc()) })
+    }
+    pub(crate) fn as_slice(&self) -> &[T] { self.0.as_slice() }
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] { self.0.as_mut_slice() }
+    pub(crate) fn push(&mut self, value: T) { reserve(self.0.push(value)); }
+    pub(crate) fn pop(&mut self) -> Option<T> { self.0.pop() }
+    pub(crate) fn insert(&mut self, index: usize, value: T) {
+        self.0.insert(index, value).unwrap_or_else(|_| oom());
+    }
+    pub(crate) fn remove(&mut self, index: usize) -> T {
+        self.0.remove(index).unwrap_or_else(|_| oom())
+    }
+    pub(crate) fn swap_remove(&mut self, index: usize) -> T {
+        self.0.swap_remove(index).unwrap_or_else(|_| oom())
+    }
+    pub(crate) fn extend_from_slice(&mut self, other: &[T]) where T: Clone {
+        reserve(self.0.extend_from_slice(other));
+    }
+    pub(crate) fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        reserve(self.0.extend(iter));
+    }
+    pub(crate) fn reserve(&mut self, n: usize) { reserve(self.0.reserve(n)); }
+    pub(crate) fn truncate(&mut self, n: usize) { self.0.truncate(n); }
+    pub(crate) fn clear(&mut self) { self.0.clear(); }
+    pub(crate) fn retain(&mut self, f: impl FnMut(&T) -> bool) { self.0.retain(f); }
+    pub(crate) fn resize(&mut self, n: usize, value: T) where T: Clone {
+        reserve(self.0.resize(n, value));
+    }
+    pub(crate) fn split_off(&mut self, at: usize) -> Self {
+        Self(self.0.split_off(at).unwrap_or_else(|_| oom()))
+    }
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        reserve(self.0.append(&mut other.0));
+    }
+    pub(crate) fn dedup(&mut self) where T: PartialEq { self.0.dedup(); }
+    pub(crate) fn dedup_by_key<F, K>(&mut self, f: F) where F: FnMut(&mut T) -> K, K: PartialEq {
+        self.0.dedup_by_key(f);
+    }
+    pub(crate) fn dedup_by<F>(&mut self, same_bucket: F) where F: FnMut(&mut T, &mut T) -> bool {
+        self.0.dedup_by(same_bucket);
+    }
+    pub(crate) fn drain<R>(&mut self, range: R) -> fc::Drain<'_, T>
+    where R: std::ops::RangeBounds<usize> {
+        self.0.drain(range).unwrap_or_else(|_| oom())
     }
 }
 impl<T> std::ops::Deref for Vec<T> {
-    type Target = std::vec::Vec<T, CaresAllocator>;
-    fn deref(&self) -> &Self::Target { &self.0 }
+    type Target = [T];
+    fn deref(&self) -> &[T] { self.0.as_slice() }
 }
-impl<T> std::ops::DerefMut for Vec<T> { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 } }
+impl<T> std::ops::DerefMut for Vec<T> {
+    fn deref_mut(&mut self) -> &mut [T] { self.0.as_mut_slice() }
+}
 impl<T> AsRef<[T]> for Vec<T> { fn as_ref(&self) -> &[T] { self } }
+impl<T> AsMut<[T]> for Vec<T> { fn as_mut(&mut self) -> &mut [T] { self } }
 impl<T> std::borrow::Borrow<[T]> for Vec<T> { fn borrow(&self) -> &[T] { self } }
 impl<T> FromIterator<T> for Vec<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        let mut out = Self::new();
-        out.extend(iter);
-        out
+        Self(reserve(fc::Vec::from_iter_in(iter, alloc())))
     }
 }
-impl<T> Extend<T> for Vec<T> { fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { self.0.extend(iter); } }
+impl<T> Extend<T> for Vec<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { self.extend(iter) }
+}
 impl<T> IntoIterator for Vec<T> {
     type Item = T;
-    type IntoIter = std::vec::IntoIter<T, CaresAllocator>;
-    fn into_iter(self) -> Self::IntoIter { self.0.into_iter() }
+    type IntoIter = <fc::Vec<T> as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter { <fc::Vec<T> as IntoIterator>::into_iter(self.0) }
 }
 impl<'a, T> IntoIterator for &'a Vec<T> {
     type Item = &'a T;
@@ -291,13 +360,29 @@ impl<T: PartialEq> PartialEq<&[T]> for Vec<T> {
 impl<T: PartialEq> PartialEq<std::vec::Vec<T>> for Vec<T> {
     fn eq(&self, other: &std::vec::Vec<T>) -> bool { self.as_slice() == other }
 }
+impl<T: PartialEq> PartialEq for Vec<T> {
+    fn eq(&self, other: &Self) -> bool { self.as_slice() == other.as_slice() }
+}
+impl<T: Eq> Eq for Vec<T> {}
+impl<T: PartialOrd> PartialOrd for Vec<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { self.as_slice().partial_cmp(other.as_slice()) }
+}
+impl<T: Ord> Ord for Vec<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.as_slice().cmp(other.as_slice()) }
+}
+impl<T: std::hash::Hash> std::hash::Hash for Vec<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.as_slice().hash(state) }
+}
+impl<T: std::fmt::Debug> std::fmt::Debug for Vec<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.as_slice().fmt(f) }
+}
 
 /// DNS wire buffers use the same callback-backed storage as every other
 /// container.
 pub(crate) type ByteBuf = Vec<u8>;
 
 /// Byte-buffer writes for DNS serialization.
-#[allow(dead_code)] // The full trait is used by the packet tests.
+#[allow(dead_code)]
 pub(crate) trait BufMut {
     fn put_u8(&mut self, value: u8);
     fn put_u16(&mut self, value: u16);
@@ -325,7 +410,6 @@ impl FallibleString {
 impl std::ops::Deref for FallibleString {
     type Target = str;
     fn deref(&self) -> &str {
-        // All construction and mutation accepts valid UTF-8 only.
         unsafe { std::str::from_utf8_unchecked(&self.0) }
     }
 }
@@ -337,6 +421,7 @@ impl std::fmt::Write for FallibleString {
 pub(crate) struct String(Vec<u8>);
 impl String {
     pub(crate) fn new() -> Self { Self(Vec::new()) }
+    pub(crate) fn with_capacity(n: usize) -> Self { Self(Vec::with_capacity(n)) }
     pub(crate) fn as_str(&self) -> &str { self }
     pub(crate) fn push_str(&mut self, s: &str) { self.0.extend_from_slice(s.as_bytes()); }
     pub(crate) fn push(&mut self, ch: char) { self.push_str(ch.encode_utf8(&mut [0; 4])); }
@@ -352,14 +437,15 @@ impl String {
 impl std::ops::Deref for String {
     type Target = str;
     fn deref(&self) -> &str {
-        // All construction and mutation accepts valid UTF-8 only.
         unsafe { std::str::from_utf8_unchecked(&self.0) }
     }
 }
 impl std::fmt::Debug for String {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { std::fmt::Debug::fmt(&**self, f) }
 }
-impl std::fmt::Display for String { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self) } }
+impl std::fmt::Display for String {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self) }
+}
 impl std::fmt::Write for String {
     fn write_str(&mut self, s: &str) -> std::fmt::Result { self.push_str(s); Ok(()) }
 }
@@ -378,7 +464,6 @@ impl From<&str> for String { fn from(s: &str) -> Self { let mut out = Self::new(
 impl PartialEq<str> for String { fn eq(&self, other: &str) -> bool { &**self == other } }
 impl PartialEq<&str> for String { fn eq(&self, other: &&str) -> bool { &**self == *other } }
 
-/// `vec!` for allocator-backed vectors (mainly convenient in tests).
 #[cfg(test)]
 macro_rules! vec {
     () => { $crate::mem::Vec::new() };
@@ -402,7 +487,7 @@ pub(crate) fn join<S: AsRef<str>>(parts: &[S], separator: &str) -> String {
 }
 
 #[derive(Debug)]
-pub(crate) struct CString { ptr: NonNull<u8>, len: usize, free: Free }
+pub(crate) struct CString { ptr: NonNull<u8>, len: usize, alloc: fc::Alloc }
 impl CString {
     pub(crate) fn from_string(s: FallibleString) -> Result<Self, crate::core::AresError> {
         Self::new(s.as_bytes())
@@ -412,54 +497,40 @@ impl CString {
         if bytes.contains(&0) { return Err(crate::ffi::error::ARES_EBADRESP.into()); }
         let len = bytes.len();
         let size = len.checked_add(1).filter(|&n| n <= isize::MAX as usize).ok_or(NoMemory)?;
-        let hooks = hooks();
-        let ptr = NonNull::new(unsafe { (hooks.malloc)(size).cast::<u8>() }).ok_or(NoMemory)?;
+        let a = alloc();
+        let ptr = NonNull::new(unsafe { a.alloc(size).cast::<u8>() }).ok_or(NoMemory)?;
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), len);
             ptr.as_ptr().add(len).write(0);
         }
-        Ok(Self { ptr, len, free: hooks.free })
+        Ok(Self { ptr, len, alloc: a })
     }
     pub(crate) fn as_c_str(&self) -> &std::ffi::CStr { self }
     pub(crate) fn as_bytes(&self) -> &[u8] { self.to_bytes() }
     pub(crate) fn into_raw(self) -> *mut std::ffi::c_char {
-        // Raw C ownership obeys the library-init lifetime, like upstream.
         std::mem::ManuallyDrop::new(self).ptr.as_ptr().cast()
     }
-    /// Reclaim a pointer produced by [`CString::into_raw`]. As upstream, the
-    /// caller must free it before `ares_library_cleanup` restores the defaults.
     pub(crate) unsafe fn from_raw(ptr: *mut std::ffi::c_char) -> Self {
-        // SAFETY: the caller passes a live CString produced by into_raw.
         let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
-        let free = hooks().free;
-        // SAFETY: checked by the caller and asserted above.
-        Self { ptr: unsafe { NonNull::new_unchecked(ptr) }.cast(), len: bytes.len(), free }
+        Self { ptr: unsafe { NonNull::new_unchecked(ptr) }.cast(), len: bytes.len(), alloc: alloc() }
     }
 }
 impl std::ops::Deref for CString {
     type Target = std::ffi::CStr;
     fn deref(&self) -> &Self::Target {
-        // Construction guarantees exactly one trailing NUL.
         unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(std::slice::from_raw_parts(self.ptr.as_ptr(), self.len + 1)) }
     }
 }
 impl Default for CString {
     fn default() -> Self {
-        match Self::new([]) {
-            Ok(empty) => empty,
-            Err(_) => std::process::abort(),
-        }
+        match Self::new([]) { Ok(empty) => empty, Err(_) => oom() }
     }
 }
 impl Clone for CString {
     fn clone(&self) -> Self {
-        // A live CString is NUL-free, so only allocation can fail.
-        match Self::new(self.as_bytes()) {
-            Ok(copy) => copy,
-            Err(_) => std::process::abort(),
-        }
+        match Self::new(self.as_bytes()) { Ok(copy) => copy, Err(_) => oom() }
     }
 }
 impl Drop for CString {
-    fn drop(&mut self) { unsafe { (self.free)(self.ptr.as_ptr().cast()) }; }
+    fn drop(&mut self) { unsafe { self.alloc.dealloc(self.ptr.as_ptr().cast()) }; }
 }

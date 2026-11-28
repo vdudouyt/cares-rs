@@ -10,7 +10,7 @@ use crate::mem::BufMut;
 /// (ip6.arpa) needs up to 34.
 const MAX_LABEL_PARTS: usize = 40;
 
-pub type LabelVec<'a> = ArrayVec<&'a str, MAX_LABEL_PARTS>;
+pub type LabelVec<'a> = ArrayVec<&'a [u8], MAX_LABEL_PARTS>;
 
 #[derive(Clone, Debug)]
 pub struct SliceBuf<'a> {
@@ -105,7 +105,7 @@ impl<'a> DnsQuery<'a> {
     #[cfg(test)]
     pub fn new(domain: &'a str, qtype: u16, qclass: u16) -> DnsQuery<'a> {
         DnsQuery {
-            name: domain.split('.').collect(),
+            name: domain.split('.').map(str::as_bytes).collect(),
             qtype,
             qclass
         }
@@ -120,7 +120,7 @@ impl<'a> DnsQuery<'a> {
     pub fn write<B: BufMut>(&self, b: &mut B) {
         for label in &self.name {
             b.put_u8(label.len() as u8);
-            b.put_slice(label.as_bytes());
+            b.put_slice(label);
         }
         b.put_u8(0);
         b.put_u16(self.qtype);
@@ -138,7 +138,7 @@ impl<'a> DnsLabel<'a> {
     #[cfg(test)]
     pub fn new(name: &[&'a str], offset: Option<u16>) -> DnsLabel<'a> {
         let mut v = LabelVec::new();
-        for &s in name { v.push(s); }
+        for &s in name { v.push(s.as_bytes()); }
         DnsLabel { name: v, offset }
     }
     pub fn parse(buf: &mut SliceBuf<'a>) -> Option<DnsLabel<'a>> {
@@ -168,7 +168,7 @@ impl<'a> DnsLabel<'a> {
                 return None;
             }
 
-            let Some(s) = buf.get_str(len as usize) else { buf.pos = saved_pos; return None; };
+            let Some(s) = buf.get_slice(len as usize) else { buf.pos = saved_pos; return None; };
             if name.try_push(s).is_err() { buf.pos = saved_pos; return None; }
         }
 
@@ -186,12 +186,18 @@ impl<'a> DnsLabel<'a> {
         let suffix = self.offset.map(|off| {
             crate::core::wire_name::Name::parse(packet, &mut usize::from(off)).ok_or(ARES_EBADRESP)
         }).transpose()?;
-        let labels = self.name.iter().map(|s| s.as_bytes()).chain(suffix.into_iter().flat_map(|n| n.labels()));
+        let labels = self.name.iter().copied().chain(suffix.into_iter().flat_map(|n| n.labels()));
         for (i, label) in labels.enumerate() {
             if i != 0 { out.write_char('.').map_err(|_| ARES_ENOMEM)?; }
             for &b in label {
-                if b == b'.' || b == b'\\' { out.write_char('\\').map_err(|_| ARES_ENOMEM)?; }
-                out.write_char(b as char).map_err(|_| ARES_ENOMEM)?;
+                if !(0x20..=0x7e).contains(&b) {
+                    write!(out, "\\{b:03}").map_err(|_| ARES_ENOMEM)?;
+                } else {
+                    if matches!(b, b'"' | b'.' | b';' | b'\\' | b'(' | b')' | b'@' | b'$') {
+                        out.write_char('\\').map_err(|_| ARES_ENOMEM)?;
+                    }
+                    out.write_char(b as char).map_err(|_| ARES_ENOMEM)?;
+                }
             }
         }
         Ok(())

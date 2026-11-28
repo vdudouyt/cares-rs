@@ -204,7 +204,8 @@ mod tests {
     #[test]
     fn readable_this_turn_needs_a_report_and_is_consumed_by_a_read() {
         let r = Reactor::new();
-        let sock = crate::mem::rc(Counting { reads: Cell::new(0) });
+        let counting = crate::mem::rc(Counting { reads: Cell::new(0) });
+        let sock = crate::mem::rc_socket_rc(counting.clone());
         let a = AsyncSocket::new(sock.clone(), &r);
         assert!(!a.readable_this_turn(), "no report yet (C1)");
 
@@ -215,7 +216,7 @@ mod tests {
         assert!(a.readable_this_turn());
 
         let _ = a.read_datagram();
-        assert_eq!(sock.reads.get(), 1);
+        assert_eq!(counting.reads.get(), 1);
         assert!(!a.readable_this_turn(), "a read consumes the report");
 
         r.set_ready_fds_with(|_, _| false);
@@ -226,7 +227,7 @@ mod tests {
     #[test]
     fn dropping_async_deregisters_its_fd() {
         let r = Reactor::new();
-        let a = AsyncSocket::new(crate::mem::rc(Counting { reads: Cell::new(0) }), &r);
+        let a = AsyncSocket::new(crate::mem::rc_socket(Counting { reads: Cell::new(0) }), &r);
         let mut rd = Box::pin(a.writable());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(rd.as_mut().poll(&mut cx).is_pending());

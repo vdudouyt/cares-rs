@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn shared_conn_releases_slot_on_drop() {
         let rt = Runtime::new();
-        let tc = TcpConn::new(rt.register_socket(crate::mem::rc(AlwaysReadable { fd: 5 })));
+        let tc = TcpConn::new(rt.register_socket(crate::mem::rc_socket(AlwaysReadable { fd: 5 })));
 
         let a = Conn::shared(tc.clone(), 7);
         let b = Conn::shared(tc.clone(), 9);
@@ -289,7 +289,7 @@ mod tests {
         let mut trial = 0;
         while trial < 20 {
             let rt = Runtime::new();
-            let sock: Rc<dyn Socket> = crate::mem::rc(AlwaysReadable { fd: 42 });
+            let sock: Rc<dyn Socket> = crate::mem::rc_socket(AlwaysReadable { fd: 42 });
             // Tag 0xABAB: the datagram AlwaysReadable yields routes to us.
             let mut conn = Conn::shared_udp(UdpConn::new(rt.register_socket(sock), false), 0xABAB);
             let mut cx = Context::from_waker(Waker::noop());

@@ -1,7 +1,7 @@
 //! Parsed-reply engine for the legacy `ares_parse_*` API and lookup callbacks:
 //! classify replies by rcode, follow CNAME chains, and collect typed records.
 
-use crate::mem::{join, CString, Vec};
+use crate::mem::{CString, Vec};
 
 use crate::core::packets::{DnsAnswer, DnsHeader, DnsLabel, DnsQuery, RRParser, SliceBuf};
 use crate::core::AresError;
@@ -97,17 +97,14 @@ impl<'a> ParsedResponse<'a> {
     /// Legacy parsers validate the echoed name and CNAME chain even when their
     /// output type does not use those names. Do so without materializing them.
     pub(crate) fn validate_names(&self, packet: &[u8]) -> Result<(), i32> {
-        struct NoNul;
-        impl std::fmt::Write for NoNul {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                if s.as_bytes().contains(&0) { Err(std::fmt::Error) } else { Ok(()) }
-            }
+        struct Sink;
+        impl std::fmt::Write for Sink {
+            fn write_str(&mut self, _: &str) -> std::fmt::Result { Ok(()) }
         }
-        if self.query.name.iter().any(|s| s.as_bytes().contains(&0)) { return Err(ARES_EBADRESP); }
         for answer in self.answers.iter().filter(|a| a.class == 1 && a.record_type == RECORD_TYPE_CNAME) {
             let target = DnsLabel::parse(&mut SliceBuf::new(answer.data)).ok_or(ARES_EBADRESP)?;
-            target.write_to(packet, &mut NoNul).map_err(|_| ARES_EBADRESP)?;
-            answer.name.write_to(packet, &mut NoNul).map_err(|_| ARES_EBADRESP)?;
+            target.write_to(packet, &mut Sink).map_err(|_| ARES_EBADRESP)?;
+            answer.name.write_to(packet, &mut Sink).map_err(|_| ARES_EBADRESP)?;
         }
         Ok(())
     }
@@ -157,8 +154,11 @@ impl<'a> ParsedResponse<'a> {
     }
 
     pub(crate) fn process_answers<T: RRParser<'a>>(self, buf: &[u8], expected_record_type: u16) -> Result<ParsedRRs<T>, AresError> {
-        // The echoed question name is untrusted and may contain a NUL.
-        let query_name = join(&self.query.name, ".");
+        // The echoed question name is untrusted and may contain any wire byte;
+        // escape it before it reaches a NUL-terminated C string.
+        let query_name = DnsLabel { name: self.query.name.clone(), offset: None }
+            .build_string(buf)
+            .ok_or(AresError::from(ARES_EBADRESP))?;
         let mut name = CString::new(query_name.as_bytes()).map_err(|_| AresError::from(ARES_EBADRESP))?;
         let mut items: Vec<T> = Vec::with_capacity(self.answers.len());
         let mut aliases = Vec::new();

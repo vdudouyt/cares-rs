@@ -1,62 +1,115 @@
-//! Hash tables backed by the registered c-ares allocation callbacks.
-use super::CaresAllocator;
+//! Hash tables backed by the allocator-aware fallible collections.
 use std::ops::{Deref, DerefMut};
 
-// SAFETY: delegate to the same allocator implementation used by our vectors
-// and boxes. Both interfaces have identical allocation/layout contracts.
-unsafe impl allocator_api2::alloc::Allocator for CaresAllocator {
-    fn allocate(&self, layout: std::alloc::Layout) -> Result<std::ptr::NonNull<[u8]>, allocator_api2::alloc::AllocError> {
-        std::alloc::Allocator::allocate(self, layout).map_err(|_| allocator_api2::alloc::AllocError)
-    }
+use fallible_collections2 as fc;
 
-    unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, layout: std::alloc::Layout) {
-        unsafe { std::alloc::Allocator::deallocate(self, ptr, layout) }
-    }
-}
+use super::{alloc, oom, reserve};
 
-#[derive(Clone, Debug)]
-pub(crate) struct HashMap<K, V>(hashbrown::HashMap<K, V, std::hash::RandomState, CaresAllocator>);
+pub(crate) struct HashMap<K, V>(fc::HashMap<K, V>);
 
 impl<K, V> HashMap<K, V> {
     pub(crate) fn new() -> Self {
-        Self(hashbrown::HashMap::with_hasher_in(std::hash::RandomState::new(), CaresAllocator))
+        Self(fc::HashMap::new_in(alloc()))
     }
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self(hashbrown::HashMap::with_capacity_and_hasher_in(capacity, std::hash::RandomState::new(), CaresAllocator))
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self
+    where K: Eq + std::hash::Hash {
+        Self(reserve(fc::HashMap::with_capacity_in(capacity, alloc())))
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V>
+    where K: Eq + std::hash::Hash {
+        self.0.insert(key, value).unwrap_or_else(|_| oom())
+    }
+
+    pub(crate) fn entry(&mut self, key: K) -> Entry<'_, K, V>
+    where K: Eq + std::hash::Hash {
+        Entry(self.0.entry(key).unwrap_or_else(|_| oom()))
     }
 }
+
+pub(crate) struct Entry<'a, K, V>(fc::hash_map::Entry<'a, K, V>);
+
+impl<'a, K, V> Entry<'a, K, V> {
+    pub(crate) fn or_insert(self, default: V) -> &'a mut V { self.0.or_insert(default) }
+    pub(crate) fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
+        self.0.or_insert_with(default)
+    }
+}
+
+impl<'a, K, V: Default> Entry<'a, K, V> {
+    pub(crate) fn or_default(self) -> &'a mut V { self.0.or_default() }
+}
+
+impl<K, V> Default for HashMap<K, V> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V: Clone> Clone for HashMap<K, V> {
+    fn clone(&self) -> Self { Self(reserve(self.0.clone_in(alloc()))) }
+}
+
+impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for HashMap<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+
 impl<K: Eq + std::hash::Hash, V: PartialEq> PartialEq for HashMap<K, V> {
     fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
 }
 impl<K: Eq + std::hash::Hash, V: Eq> Eq for HashMap<K, V> {}
-impl<K, V> Default for HashMap<K, V> { fn default() -> Self { Self::new() } }
+
 impl<K, V> Deref for HashMap<K, V> {
-    type Target = hashbrown::HashMap<K, V, std::hash::RandomState, CaresAllocator>;
+    type Target = fc::HashMap<K, V>;
     fn deref(&self) -> &Self::Target { &self.0 }
 }
-impl<K, V> DerefMut for HashMap<K, V> { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 } }
+impl<K, V> DerefMut for HashMap<K, V> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+
 impl<K, V> IntoIterator for HashMap<K, V> {
     type Item = (K, V);
-    type IntoIter = hashbrown::hash_map::IntoIter<K, V, CaresAllocator>;
-    fn into_iter(self) -> Self::IntoIter { self.0.into_iter() }
+    type IntoIter = <fc::HashMap<K, V> as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        <fc::HashMap<K, V> as IntoIterator>::into_iter(self.0)
+    }
 }
 impl<'a, K, V> IntoIterator for &'a HashMap<K, V> {
     type Item = (&'a K, &'a V);
-    type IntoIter = hashbrown::hash_map::Iter<'a, K, V>;
-    fn into_iter(self) -> Self::IntoIter { self.0.iter() }
+    type IntoIter = <&'a fc::HashMap<K, V> as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        <&'a fc::HashMap<K, V> as IntoIterator>::into_iter(&self.0)
+    }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct HashSet<K>(hashbrown::HashSet<K, std::hash::RandomState, CaresAllocator>);
+pub(crate) struct HashSet<K>(fc::HashSet<K>);
 
 impl<K> HashSet<K> {
     pub(crate) fn new() -> Self {
-        Self(hashbrown::HashSet::with_hasher_in(std::hash::RandomState::new(), CaresAllocator))
+        Self(fc::HashSet::new_in(alloc()))
+    }
+
+    pub(crate) fn insert(&mut self, value: K) -> bool
+    where K: Eq + std::hash::Hash {
+        self.0.insert(value).unwrap_or_else(|_| oom())
     }
 }
-impl<K> Default for HashSet<K> { fn default() -> Self { Self::new() } }
+
+impl<K> Default for HashSet<K> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> Clone for HashSet<K> {
+    fn clone(&self) -> Self { Self(reserve(self.0.clone_in(alloc()))) }
+}
+
+impl<K: std::fmt::Debug> std::fmt::Debug for HashSet<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+
 impl<K> Deref for HashSet<K> {
-    type Target = hashbrown::HashSet<K, std::hash::RandomState, CaresAllocator>;
+    type Target = fc::HashSet<K>;
     fn deref(&self) -> &Self::Target { &self.0 }
 }
-impl<K> DerefMut for HashSet<K> { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 } }
+impl<K> DerefMut for HashSet<K> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
