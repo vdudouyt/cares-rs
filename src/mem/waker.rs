@@ -23,10 +23,14 @@ impl ReadyFlag {
 }
 
 const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_ref, release);
+// Match Arc's soft limit: leave the upper half of usize as overflow headroom.
+const MAX_REFCOUNT: usize = isize::MAX as usize;
 unsafe fn clone(ptr: *const ()) -> RawWaker {
     let state = unsafe { &*ptr.cast::<State>() };
-    // Match Arc's overflow defense; reference-count overflow is not OOM.
-    if state.refs.fetch_add(1, Ordering::Relaxed) >= isize::MAX as usize { std::process::abort(); }
+    // Match Arc::clone: count first, then abort if the previous count was past
+    // the soft limit. Reference-count overflow is not OOM.
+    let old = state.refs.fetch_add(1, Ordering::Relaxed);
+    if old > MAX_REFCOUNT { std::process::abort(); }
     RawWaker::new(ptr, &VTABLE)
 }
 unsafe fn wake_ref(ptr: *const ()) {
