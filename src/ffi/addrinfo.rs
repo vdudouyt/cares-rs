@@ -37,102 +37,62 @@ pub struct ares_addrinfo {
     pub name: *mut c_char,
 }
 
-/// Build the C node list from AddrRecords at delivery time, preserving arrival
-/// order and carrying ai_ttl from the answer records.
-pub(crate) fn nodes_from_addr_records(
-    records: &[AddrRecord],
-    port: u16,
-    socktype: c_int,
-    protocol: c_int,
-) -> *mut ares_addrinfo_node {
-    let mut head: *mut ares_addrinfo_node = std::ptr::null_mut();
-    let mut tail: *mut ares_addrinfo_node = std::ptr::null_mut();
-    for record in records {
-        let (ai_family, ai_addrlen, ai_addr): (c_int, libc::socklen_t, *mut libc::sockaddr) = match record.ip {
-            IpAddr::V4(v4) => {
-                let sa = crate::mem::boxed_infallible(libc::sockaddr_in {
-                    sin_family: libc::AF_INET as libc::sa_family_t,
-                    sin_port: port.to_be(),
-                    sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(v4.octets()) },
-                    sin_zero: [0; 8],
-                });
-                (libc::AF_INET, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                 crate::mem::into_raw(sa) as *mut libc::sockaddr)
-            }
-            IpAddr::V6(v6) => {
-                let sa = crate::mem::boxed_infallible(libc::sockaddr_in6 {
-                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                    sin6_port: port.to_be(),
-                    sin6_flowinfo: 0,
-                    sin6_addr: libc::in6_addr { s6_addr: v6.octets() },
-                    sin6_scope_id: 0,
-                });
-                (libc::AF_INET6, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                 crate::mem::into_raw(sa) as *mut libc::sockaddr)
-            }
-        };
-        let node = crate::mem::into_raw(crate::mem::boxed_infallible(ares_addrinfo_node {
-            ai_ttl: record.ttl as c_int,
-            ai_flags: 0,
-            ai_family,
-            ai_socktype: socktype,
-            ai_protocol: protocol,
-            ai_addrlen,
-            ai_addr,
-            ai_next: std::ptr::null_mut(),
-        }));
-        if head.is_null() {
-            head = node;
-        } else {
-            unsafe { (*tail).ai_next = node };
-        }
-        tail = node;
-    }
-    head
+/// Own the whole partially constructed graph, so every failure unwinds without
+/// allocating and before any pointer is handed to the application.
+struct Building(*mut ares_addrinfo);
+impl Drop for Building {
+    fn drop(&mut self) { unsafe { ares_freeaddrinfo(self.0) }; }
 }
 
-/// Build the CNAME chain in reply order; `alias` is the owner, `name` the target,
-/// and absent strings stay NULL.
-pub(crate) fn cnames_from_entries(entries: &[crate::core::response::CnameEntry]) -> *mut ares_addrinfo_cname {
-    let mut head: *mut ares_addrinfo_cname = std::ptr::null_mut();
-    let mut tail: *mut ares_addrinfo_cname = std::ptr::null_mut();
-    for entry in entries {
-        let alias = entry
-            .alias
-            .as_ref()
-            .map(|s| s.clone().into_raw())
-            .unwrap_or(std::ptr::null_mut());
-        let name = entry
-            .name
-            .as_ref()
-            .map(|s| s.clone().into_raw())
-            .unwrap_or(std::ptr::null_mut());
-        let node = crate::mem::into_raw(crate::mem::boxed_infallible(ares_addrinfo_cname {
-            ttl: entry.ttl as c_int,
-            alias,
-            name,
-            next: std::ptr::null_mut(),
-        }));
-        if head.is_null() {
-            head = node;
-        } else {
-            unsafe { (*tail).next = node };
+pub(crate) fn build_ares_addrinfo(out: &crate::core::async_client::AddrInfoOut, port: u16) -> Result<*mut ares_addrinfo, c_int> {
+    let graph = Building(crate::mem::new_raw(ares_addrinfo {
+        cnames: std::ptr::null_mut(), nodes: std::ptr::null_mut(), name: std::ptr::null_mut(),
+    })?);
+    // SAFETY: graph owns all linked nodes until the final transfer. Link each
+    // empty node before allocating its children so the guard reclaims it on OOM.
+    unsafe {
+        (*graph.0).name = CString::new(out.name.as_bytes()).map_err(|e| e.code())?.into_raw();
+        let mut link = &mut (*graph.0).nodes;
+        for record in &out.records {
+            *link = crate::mem::new_raw(ares_addrinfo_node {
+                ai_ttl: record.ttl as c_int, ai_flags: 0,
+                ai_family: if record.ip.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 },
+                ai_socktype: out.socktype, ai_protocol: out.protocol,
+                ai_addrlen: 0, ai_addr: std::ptr::null_mut(), ai_next: std::ptr::null_mut(),
+            })?;
+            let node = &mut **link;
+            node.ai_addr = match record.ip {
+                IpAddr::V4(v4) => {
+                    node.ai_addrlen = std::mem::size_of::<libc::sockaddr_in>() as _;
+                    crate::mem::new_raw(libc::sockaddr_in {
+                        sin_family: libc::AF_INET as _, sin_port: port.to_be(),
+                        sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(v4.octets()) }, sin_zero: [0; 8],
+                    })?.cast()
+                }
+                IpAddr::V6(v6) => {
+                    node.ai_addrlen = std::mem::size_of::<libc::sockaddr_in6>() as _;
+                    crate::mem::new_raw(libc::sockaddr_in6 {
+                        sin6_family: libc::AF_INET6 as _, sin6_port: port.to_be(), sin6_flowinfo: 0,
+                        sin6_addr: libc::in6_addr { s6_addr: v6.octets() }, sin6_scope_id: 0,
+                    })?.cast()
+                }
+            };
+            link = &mut node.ai_next;
         }
-        tail = node;
+        let mut link = &mut (*graph.0).cnames;
+        for entry in &out.cnames {
+            *link = crate::mem::new_raw(ares_addrinfo_cname {
+                ttl: entry.ttl as _, alias: std::ptr::null_mut(), name: std::ptr::null_mut(), next: std::ptr::null_mut(),
+            })?;
+            let node = &mut **link;
+            if let Some(s) = &entry.alias { node.alias = CString::new(s.as_bytes()).map_err(|e| e.code())?.into_raw(); }
+            if let Some(s) = &entry.name { node.name = CString::new(s.as_bytes()).map_err(|e| e.code())?.into_raw(); }
+            link = &mut node.next;
+        }
     }
-    head
-}
-
-pub(crate) fn build_ares_addrinfo(
-    name: &str,
-    nodes: *mut ares_addrinfo_node,
-    cnames: *mut ares_addrinfo_cname,
-) -> *mut ares_addrinfo {
-    crate::mem::into_raw(crate::mem::boxed_infallible(ares_addrinfo {
-        cnames,
-        nodes,
-        name: CString::new(name.as_bytes()).unwrap_or_default().into_raw(),
-    }))
+    let ptr = graph.0;
+    std::mem::forget(graph);
+    Ok(ptr)
 }
 
 pub(crate) unsafe fn free_addrinfo_nodes(mut node: *mut ares_addrinfo_node) {

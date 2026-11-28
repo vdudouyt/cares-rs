@@ -5,7 +5,6 @@
 use super::*;
 use crate::core::async_client::{normalize_port, AsyncClient, ServerSpec};
 use crate::core::fds::{clamp_timeout, getsock_mask, nfds, TimeoutChoice};
-use crate::core::async_client::ServerStateHook;
 use crate::async_runtime::Runtime;
 use crate::ffi::ares_options::{ares_sock_state_cb, ARES_OPT_SORTLIST};
 use crate::ffi::ares_socket::SocketConfig;
@@ -13,6 +12,20 @@ use crate::ffi::event_thread::{self, EventThread};
 use std::cell::{Cell, RefCell};
 use crate::mem::Vec;
 use std::sync::{Condvar, Mutex};
+
+/// Copying a registered callback needs no allocation and holds no channel borrow.
+#[derive(Clone, Copy)]
+pub(crate) struct ServerStateHook { callback: AresServerStateCallback, arg: *mut c_void }
+
+impl ServerStateHook {
+    pub(crate) fn call(self, server: std::net::SocketAddr, ok: bool, tcp: bool) {
+        let mut buf = [0u8; 80];
+        if std::io::Write::write_fmt(&mut &mut buf[..79], format_args!("{server}")).is_err() { return; }
+        let flags = if tcp { ARES_SERV_STATE_TCP } else { ARES_SERV_STATE_UDP };
+        // SAFETY: the application registered callback/arg; buf outlives this call.
+        unsafe { (self.callback)(buf.as_ptr().cast(), c_int::from(ok), flags, self.arg) };
+    }
+}
 
 /// The C-visible channel: core state plus the channel-level C callbacks.
 ///
@@ -71,10 +84,10 @@ impl ChannelData {
 
     /// ares_dup: deep-clone the factory rather than sharing its `Rc` (duplicated
     /// event channels each have their own thread; `Rc` refcounts aren't atomic).
-    pub(crate) fn dup_from(&self) -> Self {
-        let socket_factory = crate::mem::rc((**self.socket_factory.borrow()).clone());
-        let rt = Runtime::default();
-        let mut state = self.state.borrow().duplicate(rt.handle());
+    pub(crate) fn dup_from(&self) -> Result<Self, crate::core::AresError> {
+        let socket_factory = crate::mem::rc((**self.socket_factory.borrow()).clone())?;
+        let rt = Runtime::try_new()?;
+        let mut state = self.state.borrow().duplicate(rt.handle())?;
         state.set_socket_factory(crate::mem::rc_factory_rc(socket_factory.clone()));
         let dup = ChannelData {
             state: RefCell::new(state),
@@ -94,7 +107,7 @@ impl ChannelData {
         // The duplicate has fresh core state: rebuild its hook (not an `Rc`
         // clone — a duplicated event channel runs on its own thread).
         dup.install_server_state_hook();
-        dup
+        Ok(dup)
     }
 
     /// Wake the event thread; a full pipe means it is already awake.
@@ -105,7 +118,7 @@ impl ChannelData {
     }
 
     /// Push socket settings into a rebuilt factory after option setters.
-    pub(crate) fn refresh_socket_config(&self) {
+    pub(crate) fn refresh_socket_config(&self) -> Result<(), crate::core::AresError> {
         let socket = {
             let state = self.state.borrow();
             SocketConfig {
@@ -120,27 +133,28 @@ impl ChannelData {
                 pending_write_arg: self.pending_write_arg.get(),
             }
         };
-        let factory = self.socket_factory.borrow().with_config(socket);
+        let factory = self.socket_factory.borrow().with_config(socket)?;
         self.apply_socket_factory(factory);
+        Ok(())
     }
 
     /// Fresh channel before the no-nameserver fallback; options are applied
     /// first so ARES_FLAG_NO_DFLT_SVR and explicit servers win.
-    pub(crate) fn new_unfinalized(resolvconf: Option<&str>) -> Self {
-        let factory = crate::mem::rc(CSocketFactory::default());
-        let rt = Runtime::default();
+    pub(crate) fn new_unfinalized(resolvconf: Option<&str>) -> Result<Self, crate::core::AresError> {
+        let factory = crate::mem::rc(CSocketFactory::default())?;
+        let rt = Runtime::try_new()?;
         let state = AsyncClient::from_sysconfig_path(
             crate::mem::rc_factory_rc(factory.clone()),
             resolvconf,
             rt.handle(),
-        );
-        ChannelData::new(state, factory, rt)
+        )?;
+        Ok(ChannelData::new(state, factory, rt))
     }
 
-    pub(crate) fn new_default() -> Self {
-        let channel = ChannelData::new_unfinalized(None);
-        channel.state.borrow_mut().apply_defaults();
-        channel
+    pub(crate) fn new_default() -> Result<Self, crate::core::AresError> {
+        let channel = ChannelData::new_unfinalized(None)?;
+        channel.state.borrow_mut().apply_defaults()?;
+        Ok(channel)
     }
 
     /// Install a rebuilt factory, keeping the concrete handle and core `Rc` in sync.
@@ -285,26 +299,7 @@ impl ChannelData {
     /// succeeds or fails; the callback may re-enter the channel.
     fn install_server_state_hook(&self) {
         let arg = self.server_state_callback_arg.get();
-        let hook = self.server_state_callback.get().map(|cb| -> ServerStateHook {
-            unsafe { crate::mem::rc_unsize(crate::mem::rc(move |server: std::net::SocketAddr, ok: bool, tcp: bool| {
-                // `ip:port` / `[ip6%scope]:port` is at most 64 bytes: format it
-                // on the stack (no allocation per callback). The buffer starts
-                // zeroed and the last byte is never written, so the text is
-                // always NUL-terminated.
-                let mut buf = [0u8; 80];
-                {
-                    let mut text = &mut buf[..79];
-                    if std::io::Write::write_fmt(&mut text, format_args!("{server}")).is_err() {
-                        return;
-                    }
-                }
-                let flags = if tcp { ARES_SERV_STATE_TCP } else { ARES_SERV_STATE_UDP };
-                // SAFETY: `cb` and `arg` are what the application registered via
-                // ares_set_server_state_callback; `buf` is a NUL-terminated
-                // string that outlives the call.
-                unsafe { cb(buf.as_ptr().cast(), c_int::from(ok), flags, arg) };
-            }), |p| p as *const dyn Fn(std::net::SocketAddr, bool, bool)) }
-        });
+        let hook = self.server_state_callback.get().map(|callback| ServerStateHook { callback, arg });
         *self.state.borrow().shared.server_state_hook.borrow_mut() = hook;
     }
 }
@@ -408,9 +403,12 @@ pub(crate) unsafe fn channel_access<'a>(channel: *const ChannelData) -> Option<(
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ares_init(out_channel: *mut Channel) -> c_int {
-    let channel = crate::mem::into_raw(crate::mem::boxed_infallible(ChannelData::new_default()));
-    unsafe { *out_channel = channel };
-    ARES_SUCCESS
+    if out_channel.is_null() { return ARES_ENODATA; }
+    unsafe { *out_channel = std::ptr::null_mut() };
+    match ChannelData::new_default().and_then(|data| Ok(crate::mem::new_raw(data)?)) {
+        Ok(channel) => { unsafe { *out_channel = channel }; ARES_SUCCESS }
+        Err(e) => e.code(),
+    }
 }
 
 #[no_mangle]
@@ -421,10 +419,14 @@ pub unsafe extern "C" fn ares_dup(dest: *mut Channel, source: *const ChannelData
 
 fn dup_impl(dest: *mut Channel, source: *const ChannelData) -> c_int {
     if dest.is_null() || source.is_null() { return ARES_ENOTINITIALIZED; }
+    unsafe { *dest = std::ptr::null_mut() };
     let Some((guard, source)) = (unsafe { channel_access(source) }) else { return ARES_ENOTINITIALIZED; };
     let channeldata = source.dup_from();
     drop(guard);
-    let channel = crate::mem::into_raw(crate::mem::boxed_infallible(channeldata));
+    let channel = match channeldata.and_then(|data| Ok(crate::mem::new_raw(data)?)) {
+        Ok(channel) => channel,
+        Err(e) => return e.code(),
+    };
     let event_mode = unsafe { (*channel).event_mode.get() };
     if event_mode && !event_thread::start(channel) {
         unsafe { crate::mem::drop_box(channel) };
@@ -525,10 +527,10 @@ pub unsafe extern "C" fn ares_set_servers(channel: Channel, head: *const ares_ad
         }
         head = unsafe { (*head).next as *const ares_addr_node };
     }
-    channeldata.state.borrow_mut().set_servers(servers);
+    let status = channeldata.state.borrow_mut().set_servers(servers);
     channeldata.settle_server_change();
     channeldata.wake();
-    ARES_SUCCESS
+    status.map_or_else(|e| e.code(), |_| ARES_SUCCESS)
 }
 
 #[no_mangle]
@@ -554,10 +556,10 @@ pub unsafe extern "C" fn ares_set_servers_ports(channel: Channel, head: *const A
         }
         head = node.next as *const AresAddrPortNode;
     }
-    channeldata.state.borrow_mut().set_servers(servers);
+    let status = channeldata.state.borrow_mut().set_servers(servers);
     channeldata.settle_server_change();
     channeldata.wake();
-    ARES_SUCCESS
+    status.map_or_else(|e| e.code(), |_| ARES_SUCCESS)
 }
 
 #[no_mangle]
@@ -611,8 +613,7 @@ unsafe fn set_servers_ports_csv_impl(channeldata: &ChannelData, servers: *const 
 }
 
 fn set_servers_csv_none(channeldata: &ChannelData) -> c_int {
-    channeldata.state.borrow_mut().clear_servers();
-    ARES_SUCCESS
+    channeldata.state.borrow_mut().clear_servers().map_or_else(|e| e.code(), |_| ARES_SUCCESS)
 }
 
 fn set_servers_csv_str(channeldata: &ChannelData, s: &str) -> c_int {
@@ -646,8 +647,7 @@ fn set_servers_csv_str(channeldata: &ChannelData, s: &str) -> c_int {
             scope_id,
         });
     }
-    channeldata.state.borrow_mut().install_csv_servers(specs);
-    ARES_SUCCESS
+    channeldata.state.borrow_mut().install_csv_servers(specs).map_or_else(|e| e.code(), |_| ARES_SUCCESS)
 }
 
 #[no_mangle]
@@ -707,19 +707,20 @@ pub unsafe extern "C" fn ares_set_local_dev(channel: Channel, local_dev_name: *c
 }
 
 fn set_local_ip4_state(channeldata: &ChannelData, local_ip: u32) {
-    channeldata.state.borrow_mut().local_ip4 = local_ip;
-    channeldata.refresh_socket_config();
+    let old = std::mem::replace(&mut channeldata.state.borrow_mut().local_ip4, local_ip);
+    if channeldata.refresh_socket_config().is_err() { channeldata.state.borrow_mut().local_ip4 = old; }
 }
 
 fn set_local_ip6_state(channeldata: &ChannelData, bytes: &[u8]) {
+    let old = channeldata.state.borrow().local_ip6;
     channeldata.state.borrow_mut().local_ip6.copy_from_slice(bytes);
-    channeldata.refresh_socket_config();
+    if channeldata.refresh_socket_config().is_err() { channeldata.state.borrow_mut().local_ip6 = old; }
 }
 
 fn set_local_dev_state(channeldata: &ChannelData, name: &str) {
     // Upstream's local_dev_name buffer is 32 bytes including the NUL.
-    channeldata.state.borrow_mut().local_dev = name.chars().take(31).collect();
-    channeldata.refresh_socket_config();
+    let old = std::mem::replace(&mut channeldata.state.borrow_mut().local_dev, name.chars().take(31).collect());
+    if channeldata.refresh_socket_config().is_err() { channeldata.state.borrow_mut().local_dev = old; }
 }
 
 #[no_mangle]
@@ -727,7 +728,7 @@ fn set_local_dev_state(channeldata: &ChannelData, name: &str) {
 pub unsafe extern "C" fn ares_set_socket_callback(channel: Channel, callback: ares_sock_create_callback, arg: *mut c_void) {
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return; };
     let factory = channeldata.socket_factory.borrow().with_create_cb(callback, arg);
-    channeldata.apply_socket_factory(factory);
+    if let Ok(factory) = factory { channeldata.apply_socket_factory(factory); }
 }
 
 #[no_mangle]
@@ -842,7 +843,7 @@ pub unsafe extern "C" fn ares_set_socket_configure_callback(channel: Channel, ca
     // The event thread owns socket setup; the configure callback cannot be used.
     if channeldata.event_mode.get() { return; }
     let factory = channeldata.socket_factory.borrow().with_config_cb(callback, arg);
-    channeldata.apply_socket_factory(factory);
+    if let Ok(factory) = factory { channeldata.apply_socket_factory(factory); }
 }
 
 #[no_mangle]
@@ -878,9 +879,12 @@ pub unsafe extern "C" fn ares_set_pending_write_cb(
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return; };
     // The event thread injects its own write completions; this hook is unused.
     if channeldata.event_mode.get() { return; }
-    channeldata.pending_write_cb.set(callback);
-    channeldata.pending_write_arg.set(arg);
-    channeldata.refresh_socket_config();
+    let old_cb = channeldata.pending_write_cb.replace(callback);
+    let old_arg = channeldata.pending_write_arg.replace(arg);
+    if channeldata.refresh_socket_config().is_err() {
+        channeldata.pending_write_cb.set(old_cb);
+        channeldata.pending_write_arg.set(old_arg);
+    }
 }
 
 /// Everything is written inline, so there is nothing to drain; accepting NULL
@@ -904,7 +908,7 @@ mod tests {
     /// it directly and Tree Borrows can see any re-entrant `&mut ChannelData`.
     #[test]
     fn reentrant_spawn_from_poll_is_aliasing_clean() {
-        let channel = crate::mem::into_raw(crate::mem::boxed_infallible(ChannelData::new_default()));
+        let channel = crate::mem::new_raw(ChannelData::new_default().unwrap()).unwrap();
         // SAFETY: `channel` is a live Box for the whole test; the guards are
         // dropped before it is.
         let (guard, outer) = unsafe { channel_access(channel) }.expect("live channel");

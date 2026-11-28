@@ -9,8 +9,8 @@ use crate::plugins::edns::EdnsPlugin;
 impl AsyncClient {
     /// A fresh channel from the system config (resolv.conf + env overrides).
     /// Defaults are applied separately so options/flags set afterwards win.
-    pub fn from_sysconfig_path(factory: Rc<dyn SocketFactory>, path: Option<&str>, rt: Runtime<c_int>) -> Self {
-        let mut client = AsyncClient::build(build_sysconfig(path), factory, 53, 53, rt);
+    pub fn from_sysconfig_path(factory: Rc<dyn SocketFactory>, path: Option<&str>, rt: Runtime<c_int>) -> Result<Self, AresError> {
+        let mut client = AsyncClient::build(build_sysconfig(path), factory, 53, 53, rt)?;
         // Upstream init_by_defaults: hosts file first, then DNS.
         client.lookups = String::from("fb");
         if let Some(lookups) = client.config.lookups.clone() {
@@ -19,7 +19,7 @@ impl AsyncClient {
         if let Some(sortlist) = client.config.sortlist.as_deref() {
             client.sortlist = parse_sortlist(sortlist).unwrap_or_default();
         }
-        client
+        Ok(client)
     }
 
     /// Re-read system configuration and apply it like upstream
@@ -73,7 +73,7 @@ impl AsyncClient {
             self.config.options.use_vc = true;
         }
         if servers_updated {
-            self.servers_changed();
+            self.servers_changed()?;
         }
         self.shared.cache.borrow_mut().flush();
         Ok(())
@@ -81,7 +81,7 @@ impl AsyncClient {
 
     /// Upstream `init_by_defaults`: with no nameserver configured, add the
     /// loopback default unless ARES_FLAG_NO_DFLT_SVR asks for an empty list.
-    pub fn apply_defaults(&mut self) {
+    pub fn apply_defaults(&mut self) -> Result<(), AresError> {
         // EDNS is on unless the caller explicitly supplied ARES_OPT_FLAGS.
         if self.optmask & ARES_OPT_FLAGS == 0 {
             self.flags |= ARES_FLAG_EDNS;
@@ -96,7 +96,7 @@ impl AsyncClient {
         }
         // The end of every init path: options may have changed the servers or
         // their default ports.
-        self.servers_changed();
+        self.servers_changed()
     }
 
     /// The server list or its default ports were set or changed: resolve each
@@ -106,7 +106,7 @@ impl AsyncClient {
     /// health, plugin state (DNS cookies) and pooled conns; removed ones lose them. Duplicate
     /// entries are skipped (upstream `ares_server_isdup`). A real change also
     /// flushes the query cache.
-    pub(super) fn servers_changed(&mut self) {
+    pub(super) fn servers_changed(&mut self) -> Result<(), AresError> {
         let mut servers: Vec<ServerId> = Vec::with_capacity(self.config.nameservers.len());
         for (i, &(addr, udp_port)) in self.config.nameservers.iter().enumerate() {
             let tcp_port = self.config.tcp_ports.get(i).copied().flatten();
@@ -121,7 +121,8 @@ impl AsyncClient {
                 servers.push(id);
             }
         }
-        if servers != *self.servers {
+        let servers = crate::mem::rc(servers)?;
+        if *servers != *self.servers {
             self.shared.cache.borrow_mut().flush();
         }
         self.shared.health.borrow_mut().sync(&servers);
@@ -138,7 +139,8 @@ impl AsyncClient {
             pending.extend(tcp.into_iter().map(DroppedConn::Tcp));
             pending.extend(udp.into_iter().map(DroppedConn::Udp));
         }
-        self.servers = crate::mem::rc(servers);
+        self.servers = servers;
+        Ok(())
     }
 
 
@@ -148,7 +150,7 @@ impl AsyncClient {
         default_udp_port: u16,
         default_tcp_port: u16,
         rt: Runtime<c_int>,
-    ) -> Self {
+    ) -> Result<Self, AresError> {
         let mut client = AsyncClient {
             config,
             rt,
@@ -161,7 +163,7 @@ impl AsyncClient {
             local_ip4: 0,
             local_ip6: [0; 16],
             local_dev: String::new(),
-            shared: ChannelShared::new(),
+            shared: ChannelShared::new()?,
             plugins: Vec::new(),
             sortlist: Vec::new(),
             flags: 0,
@@ -172,7 +174,7 @@ impl AsyncClient {
             resolvconf_path: String::new(),
             hosts_path: String::new(),
             udp_max_queries: 0,
-            servers: crate::mem::rc(Vec::new()),
+            servers: crate::mem::rc(Vec::new())?,
             // Documented defaults (ares_init_options(3)): a 1-in-10 retry
             // chance with a 5 s minimum delay. They are applied here rather
             // than in `apply_defaults` so they never show up in the optmask.
@@ -182,10 +184,10 @@ impl AsyncClient {
         };
         // Run order matters: 0x20 drops case-mismatched replies before EDNS
         // validates (and updates) the server's cookie state.
-        client.add_plugin(Dns0x20Plugin::new());
-        client.add_plugin(EdnsPlugin::new());
-        client.servers_changed();
-        client
+        client.add_plugin(Dns0x20Plugin::new())?;
+        client.add_plugin(EdnsPlugin::new())?;
+        client.servers_changed()?;
+        Ok(client)
     }
 
     /// Replace the channel's socket factory (ares_set_socket_functions[_ex],
@@ -195,33 +197,40 @@ impl AsyncClient {
     }
 
     /// Register a query plugin; plugins run in registration order.
-    pub(crate) fn add_plugin(&mut self, plugin: impl Plugin + 'static) {
-        self.plugins.push(crate::mem::rc_plugin(plugin));
+    pub(crate) fn add_plugin(&mut self, plugin: impl Plugin + 'static) -> Result<(), AresError> {
+        self.plugins.push(crate::mem::rc_plugin(plugin)?);
+        Ok(())
     }
 
     /// The hosts table as a shared `Rc`, lazily loaded once. An empty
     /// `ARES_OPT_HOSTS_FILE` path means the system `/etc/hosts`.
-    pub fn hosts(&self) -> Rc<Hosts> {
+    pub fn hosts(&self) -> Result<Rc<Hosts>, AresError> {
+        if let Some(hosts) = self.hosts.get() { return Ok(hosts.clone()); }
         let path = if self.hosts_path.is_empty() {
             String::from("/etc/hosts")
         } else {
             self.hosts_path.clone()
         };
-        self.hosts
-            .get_or_init(|| crate::mem::rc(Hosts::from_path(path).unwrap_or_default()))
-            .clone()
+        let hosts = match Hosts::from_path(path) {
+            Ok(hosts) => hosts,
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(ARES_ENOMEM.into()),
+            Err(_) => Hosts::default(),
+        };
+        let hosts = crate::mem::rc(hosts)?;
+        let _ = self.hosts.set(hosts.clone());
+        Ok(hosts)
     }
 
     /// ares_dup: clone configuration but start with fresh reactor state (empty
     /// cache, no pooled connections, cleared failure timestamps — cloned counts).
-    pub fn duplicate(&self, rt: Runtime<c_int>) -> AsyncClient {
+    pub fn duplicate(&self, rt: Runtime<c_int>) -> Result<AsyncClient, AresError> {
         let mut dup = AsyncClient::build(
             self.config.clone(),
             self.factory.clone(),
             self.default_udp_port,
             self.default_tcp_port,
             rt,
-        );
+        )?;
         dup.shared.health.borrow_mut().copy_failures_from(&self.shared.health.borrow());
         dup.sortlist = self.sortlist.clone();
         dup.flags = self.flags;
@@ -240,12 +249,12 @@ impl AsyncClient {
         dup.shared.cache.borrow_mut().set_max_ttl(self.shared.cache.borrow().max_ttl());
         dup.server_failover_retry_chance = self.server_failover_retry_chance;
         dup.server_failover_retry_delay = self.server_failover_retry_delay;
-        dup
+        Ok(dup)
     }
 
     /// The optmask cascade from ares_init_options, ending with the unconditional
     /// server-health reset.
-    pub fn apply_options(&mut self, optmask: i32, o: DecodedOptions) {
+    pub fn apply_options(&mut self, optmask: i32, o: DecodedOptions) -> Result<(), AresError> {
         // Upstream drops the SERVERS bit when no server was actually supplied.
         let mut stored_mask = optmask;
         if stored_mask & ARES_OPT_SERVERS != 0 && o.servers.is_empty() {
@@ -396,7 +405,7 @@ impl AsyncClient {
             self.server_failover_retry_delay = o.failover_retry_delay;
         }
         self.optmask = stored_mask;
-        self.apply_defaults();
+        self.apply_defaults()
     }
 
     /// The pure inverse of the cascade: read the channel back into option
@@ -444,37 +453,33 @@ impl AsyncClient {
     }
 
     /// Install a decoded server list (ares_set_servers / ares_set_servers_ports).
-    pub fn set_servers(&mut self, servers: Vec<ServerSpec>) {
-        self.config.nameservers.clear();
-        self.config.tcp_ports.clear();
-        self.config.scopes.clear();
-        for server in servers.into_iter() {
-            self.config.nameservers.push((server.ip, server.udp_port));
-            self.config.tcp_ports.push(server.tcp_port);
-            self.config.scopes.push(server.scope_id);
-        }
-        self.optmask |= ARES_OPT_SERVERS;
-        self.servers_changed();
+    pub fn set_servers(&mut self, servers: Vec<ServerSpec>) -> Result<(), AresError> {
+        self.install_csv_servers(servers)
     }
 
     /// NULL/empty CSV clears every configured server (ares_set_servers*_csv).
-    pub fn clear_servers(&mut self) {
-        self.config.nameservers.clear();
-        self.config.tcp_ports.clear();
-        self.config.scopes.clear();
-        self.optmask |= ARES_OPT_SERVERS;
-        self.servers_changed();
+    pub fn clear_servers(&mut self) -> Result<(), AresError> {
+        self.install_csv_servers(Vec::new())
     }
 
     /// Install a parsed CSV server list (ares_set_servers_ports_csv). The CSV
     /// parser sets the same port on both transports; `scope_id` comes from
     /// resolving any `%iface` suffix through the channel's if-index adapter.
-    pub fn install_csv_servers(&mut self, ns: Vec<ServerSpec>) {
-        self.config.nameservers = ns.iter().map(|s| (s.ip, s.udp_port)).collect();
-        self.config.tcp_ports = ns.iter().map(|s| s.tcp_port).collect();
-        self.config.scopes = ns.iter().map(|s| s.scope_id).collect();
+    pub fn install_csv_servers(&mut self, ns: Vec<ServerSpec>) -> Result<(), AresError> {
+        let nameservers = ns.iter().map(|s| (s.ip, s.udp_port)).collect();
+        let tcp_ports = ns.iter().map(|s| s.tcp_port).collect();
+        let scopes = ns.iter().map(|s| s.scope_id).collect();
+        let old_ns = std::mem::replace(&mut self.config.nameservers, nameservers);
+        let old_tcp = std::mem::replace(&mut self.config.tcp_ports, tcp_ports);
+        let old_scopes = std::mem::replace(&mut self.config.scopes, scopes);
+        if let Err(e) = self.servers_changed() {
+            self.config.nameservers = old_ns;
+            self.config.tcp_ports = old_tcp;
+            self.config.scopes = old_scopes;
+            return Err(e);
+        }
         self.optmask |= ARES_OPT_SERVERS;
-        self.servers_changed();
+        Ok(())
     }
 
     /// The configured servers with per-entry defaults and IPv6 scope ids, in order.
@@ -593,21 +598,21 @@ mod tests {
     }
 
     pub(super) fn noop_factory() -> Rc<dyn SocketFactory> {
-        crate::mem::rc_factory(NoopFactory)
+        crate::mem::rc_factory(NoopFactory).unwrap()
     }
 
     #[test]
     fn defaults_add_loopback_unless_no_dflt_svr() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.apply_defaults();
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.apply_defaults().unwrap();
         assert_eq!(
             client.config.nameservers,
             vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), None)]
         );
 
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
         client.flags = ARES_FLAG_NO_DFLT_SVR;
-        client.apply_defaults();
+        client.apply_defaults().unwrap();
         assert!(client.config.nameservers.is_empty());
     }
 
@@ -617,8 +622,8 @@ mod tests {
     /// it as explicitly configured).
     #[test]
     fn defaults_set_server_failover_without_adding_optmask_bit() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.apply_defaults();
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.apply_defaults().unwrap();
         assert_eq!(
             client.server_failover_retry_chance, 10,
             "default server failover retry chance"
@@ -641,18 +646,18 @@ mod tests {
     /// The server list is resolved once per change and shared by lookup copies.
     #[test]
     fn servers_resolved_per_server_change_and_shared() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.set_servers(vec![spec(1)]);
-        let copy = client.derive();
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.set_servers(vec![spec(1)]).unwrap();
+        let copy = client.derive().unwrap();
         assert!(Rc::ptr_eq(&copy.servers, &client.servers), "derive shares, not recomputes");
         assert_eq!(client.servers[0].udp_addr(), SocketAddr::from(([10, 0, 0, 1], 53)));
 
-        client.set_servers(vec![spec(2)]);
+        client.set_servers(vec![spec(2)]).unwrap();
         assert_eq!(client.servers[0].udp_addr(), SocketAddr::from(([10, 0, 0, 2], 53)));
         assert_eq!(copy.servers[0].udp_addr(), SocketAddr::from(([10, 0, 0, 1], 53)), "copies keep theirs");
 
         client.default_udp_port = 5353;
-        client.servers_changed();
+        client.servers_changed().unwrap();
         assert_eq!(client.servers[0].udp_addr(), SocketAddr::from(([10, 0, 0, 2], 5353)));
     }
 
@@ -660,12 +665,12 @@ mod tests {
     /// configured; duplicates are skipped; removed servers lose their state.
     #[test]
     fn server_state_survives_server_list_changes() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.set_servers(vec![spec(1), spec(2)]);
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.set_servers(vec![spec(1), spec(2)]).unwrap();
         let first = client.servers.to_vec();
         client.shared.health.borrow_mut().record_failure(first[1]);
 
-        client.set_servers(vec![spec(2), spec(3), spec(2)]);
+        client.set_servers(vec![spec(2), spec(3), spec(2)]).unwrap();
         let second = client.servers.to_vec();
         assert_eq!(second.len(), 2, "the duplicate 10.0.0.2 is skipped");
         assert_eq!(second[0], first[1], "10.0.0.2 is the same server");
@@ -677,8 +682,8 @@ mod tests {
     /// The query cache is flushed only when the server list really changes.
     #[test]
     fn cache_flushed_only_on_real_server_change() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.set_servers(vec![spec(1)]);
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.set_servers(vec![spec(1)]).unwrap();
         client.shared.cache.borrow_mut().set_max_ttl(3600);
         let key = CacheKey::new("cached.test", 1, ARES_CLASS_IN, 0, true, false);
         let store = |c: &AsyncClient| {
@@ -687,9 +692,9 @@ mod tests {
         let cached = |c: &AsyncClient| c.shared.cache.borrow_mut().get(&key, Instant::now()).is_some();
 
         store(&client);
-        client.set_servers(vec![spec(1)]);
+        client.set_servers(vec![spec(1)]).unwrap();
         assert!(cached(&client), "same list: cache kept");
-        client.set_servers(vec![spec(2)]);
+        client.set_servers(vec![spec(2)]).unwrap();
         assert!(!cached(&client), "different list: cache flushed");
     }
 }
@@ -714,7 +719,7 @@ mod reinit_tests {
         let path = temp_conf(
             "nameserver 9.9.9.9\nsearch example.test\nlookup bind files\nsortlist 10.0.0.0/8\noptions ndots:3 attempts:2 timeout:1\n",
         );
-        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::default());
+        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
         client.resolvconf_path = crate::mem::String::from_utf8_lossy(path.to_string_lossy().as_bytes());
         client.shared.cache.borrow_mut().set_max_ttl(3600);
         let key = CacheKey::new("cached.test", 1, ARES_CLASS_IN, 0, true, false);
@@ -746,7 +751,7 @@ mod reinit_tests {
     #[test]
     fn reinit_preserves_explicitly_set_servers() {
         let path = temp_conf("nameserver 9.9.9.9\n");
-        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::default());
+        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
         client.resolvconf_path = crate::mem::String::from_utf8_lossy(path.to_string_lossy().as_bytes());
         client.set_servers(vec![ServerSpec {
             ip: IpAddr::from([8, 8, 4, 4]),

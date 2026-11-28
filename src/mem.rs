@@ -90,8 +90,8 @@ pub(crate) type Owned<T> = fc::Box<T>;
 pub type Rc<T> = fc::Rc<T>;
 pub type Weak<T> = fc::Weak<T>;
 
-pub fn rc<T>(value: T) -> Rc<T> {
-    Rc::new_in(value, alloc()).unwrap_or_else(|_| oom())
+pub fn rc<T>(value: T) -> Result<Rc<T>, NoMemory> {
+    Rc::new_in(value, alloc()).map_err(|_| NoMemory)
 }
 
 /// Coerce a sized `Rc<T>` to an unsized `Rc<U>` while preserving its allocator.
@@ -117,14 +117,14 @@ where T: crate::async_runtime::socket::Socket + 'static {
     unsafe { rc_unsize(value, |p| p as *const dyn crate::async_runtime::socket::Socket) }
 }
 
-pub(crate) fn rc_socket<T>(value: T) -> Rc<dyn crate::async_runtime::socket::Socket>
+pub(crate) fn rc_socket<T>(value: T) -> Result<Rc<dyn crate::async_runtime::socket::Socket>, NoMemory>
 where T: crate::async_runtime::socket::Socket + 'static {
-    rc_socket_rc(rc(value))
+    Ok(rc_socket_rc(rc(value)?))
 }
 
-pub(crate) fn rc_factory<T>(value: T) -> Rc<dyn crate::async_runtime::socket::SocketFactory>
+pub(crate) fn rc_factory<T>(value: T) -> Result<Rc<dyn crate::async_runtime::socket::SocketFactory>, NoMemory>
 where T: crate::async_runtime::socket::SocketFactory + 'static {
-    rc_factory_rc(rc(value))
+    Ok(rc_factory_rc(rc(value)?))
 }
 
 pub(crate) fn rc_factory_rc<T>(value: Rc<T>) -> Rc<dyn crate::async_runtime::socket::SocketFactory>
@@ -132,17 +132,18 @@ where T: crate::async_runtime::socket::SocketFactory + 'static {
     unsafe { rc_unsize(value, |p| p as *const dyn crate::async_runtime::socket::SocketFactory) }
 }
 
-pub(crate) fn rc_plugin<T>(value: T) -> Rc<dyn crate::plugins::Plugin>
+pub(crate) fn rc_plugin<T>(value: T) -> Result<Rc<dyn crate::plugins::Plugin>, NoMemory>
 where T: crate::plugins::Plugin + 'static {
-    unsafe { rc_unsize(rc(value), |p| p as *const dyn crate::plugins::Plugin) }
-}
-
-pub(crate) fn boxed_infallible<T>(value: T) -> Owned<T> {
-    fc::Box::new_in(value, alloc()).unwrap_or_else(|_| oom())
+    Ok(unsafe { rc_unsize(rc(value)?, |p| p as *const dyn crate::plugins::Plugin) })
 }
 
 pub(crate) fn boxed<T>(value: T) -> Result<Owned<T>, NoMemory> {
     fc::Box::new_in(value, alloc()).map_err(|_| NoMemory)
+}
+
+/// Allocate a C-owned value; unlike a bare pointer conversion, report failure.
+pub(crate) fn new_raw<T>(value: T) -> Result<*mut T, NoMemory> {
+    into_raw(boxed(value)?)
 }
 
 /// Initialize already-admitted storage without moving a callback into a
@@ -165,8 +166,8 @@ struct RawHeader {
 }
 
 /// Transfer a Box to an owning C handle. Pair with `drop_box`, never libc::free.
-/// Returns NULL if the ownership header cannot be allocated.
-pub(crate) fn into_raw<T: ?Sized>(value: Owned<T>) -> *mut T {
+/// A failed transfer drops the still-owned value and reports OOM.
+pub(crate) fn into_raw<T: ?Sized>(value: Owned<T>) -> Result<*mut T, NoMemory> {
     let (ptr, a) = fc::Box::into_raw_with_allocator(value);
     let layout = unsafe { std::alloc::Layout::for_value_raw(ptr as *const T) };
     let meta = ptr::metadata(ptr as *const T);
@@ -177,12 +178,12 @@ pub(crate) fn into_raw<T: ?Sized>(value: Owned<T>) -> *mut T {
         .and_then(|n| n.checked_add(layout.size().max(1)))
     else {
         unsafe { drop(fc::Box::from_raw_in(ptr, a)) };
-        return ptr::from_raw_parts_mut::<T>(ptr::null_mut::<u8>(), meta);
+        return Err(NoMemory);
     };
     let base = unsafe { a.alloc(total) }.cast::<u8>();
     if base.is_null() {
         unsafe { drop(fc::Box::from_raw_in(ptr, a)) };
-        return ptr::from_raw_parts_mut::<T>(ptr::null_mut::<u8>(), meta);
+        return Err(NoMemory);
     }
     let data = unsafe { base.add(header).add((base.add(header) as usize).wrapping_neg() & (align - 1)) };
     unsafe {
@@ -193,7 +194,7 @@ pub(crate) fn into_raw<T: ?Sized>(value: Owned<T>) -> *mut T {
         ptr::copy_nonoverlapping(ptr as *const u8, data, layout.size());
         a.dealloc_layout(NonNull::new_unchecked(ptr as *mut u8), layout);
     }
-    ptr::from_raw_parts_mut::<T>(data, ptr::metadata(ptr as *const T))
+    Ok(ptr::from_raw_parts_mut::<T>(data, meta))
 }
 
 pub(crate) unsafe fn drop_box<T: ?Sized>(ptr: *mut T) {
@@ -212,7 +213,7 @@ pub(crate) unsafe fn drop_box<T: ?Sized>(ptr: *mut T) {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct NoMemory;
+pub struct NoMemory;
 
 impl From<NoMemory> for crate::core::AresError {
     fn from(_: NoMemory) -> Self { crate::ffi::error::ARES_ENOMEM.into() }

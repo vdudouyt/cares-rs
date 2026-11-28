@@ -49,7 +49,7 @@ impl AsyncClient {
         for ch in order.into_iter() {
             match ch {
                 'f' => {
-                    if let Some(lookup) = self.hostsfile().lookup(&hostname, filter) {
+                    if let Some(lookup) = self.hostsfile().and_then(|h| h.lookup(&hostname, filter)) {
                         if !lookup.addrs.is_empty() {
                             return Ok(self.finalize_hostent(Hostent::from_lookup(lookup)));
                         }

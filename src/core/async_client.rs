@@ -173,11 +173,11 @@ pub(crate) struct ChannelShared {
 }
 
 impl ChannelShared {
-    pub(crate) fn new() -> Rc<Self> {
+    pub(crate) fn new() -> Result<Rc<Self>, AresError> {
         use rand::{RngCore, SeedableRng};
         let mut seed = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut seed);
-        crate::mem::rc(ChannelShared {
+        Ok(crate::mem::rc(ChannelShared {
             health: RefCell::new(ServerHealth::default()),
             cache: RefCell::new(QueryCache::default()),
             tcp_pool: RefCell::new(TcpPool::new()),
@@ -185,7 +185,7 @@ impl ChannelShared {
             server_state_hook: RefCell::new(None),
             qids: RefCell::new(QidRegistry::default()),
             rng: RefCell::new(rand::rngs::StdRng::from_seed(seed)),
-        })
+        })?)
     }
 
     pub(crate) fn next_u16(&self) -> u16 {
@@ -197,9 +197,9 @@ impl ChannelShared {
 impl AsyncClient {
     /// Mint the per-lookup copy every entry shim runs on: clone config and
     /// shared `Rc`s (the server list included).
-    pub(crate) fn derive(&self) -> Self {
-        self.hosts();
-        self.copy()
+    pub(crate) fn derive(&self) -> Result<Self, AresError> {
+        self.hosts()?;
+        Ok(self.copy())
     }
 
     /// Hand the caller the conns evicted by the last server-list change. The
@@ -217,7 +217,7 @@ impl AsyncClient {
             config: self.config.clone(),
             rt: self.rt.handle(),
             factory: self.factory.clone(),
-            hosts: OnceCell::from(self.hostsfile()),
+            hosts: self.hosts.clone(),
             default_udp_port: self.default_udp_port,
             default_tcp_port: self.default_tcp_port,
             socket_send_buffer_size: self.socket_send_buffer_size,
@@ -244,8 +244,8 @@ impl AsyncClient {
     }
 
     /// The hosts table; empty only on the channel-owned instance before first use.
-    fn hostsfile(&self) -> Rc<Hosts> {
-        self.hosts.get().cloned().unwrap_or_else(|| crate::mem::rc(Hosts::default()))
+    fn hostsfile(&self) -> Option<&Hosts> {
+        self.hosts.get().map(|h| &**h)
     }
 
     /// Hosts lookup honouring ARES_AI_ENVHOSTS (`CARES_HOSTS`); HOSTALIASES
@@ -261,7 +261,7 @@ impl AsyncClient {
                 return Hosts::from_path(path.as_str()).ok().and_then(|h| h.lookup(name, family));
             }
         }
-        self.hostsfile().lookup(name, family)
+        self.hostsfile()?.lookup(name, family)
     }
 
     /// ares_gethostbyname_file: a synchronous hosts-file-only lookup.
@@ -282,16 +282,16 @@ impl AsyncClient {
     /// (`ares_get_server_addr`); the transport is `tcp`. A server no longer in
     /// the list (it changed under the query) is not reported.
     fn fire_server_state_callbacks(&self, server: ServerId, ok: bool, tcp: bool) {
-        let hook = self.shared.server_state_hook.borrow().clone();
+        let hook = *self.shared.server_state_hook.borrow();
         let Some(hook) = hook else { return };
         if self.servers.contains(&server) {
-            hook(server.udp_addr(), ok, tcp);
+            hook.call(server.udp_addr(), ok, tcp);
         }
     }
 }
 
 /// The server-state callback as core sees it: `(server address, ok, tcp)`.
-pub(crate) type ServerStateHook = Rc<dyn Fn(SocketAddr, bool, bool)>;
+pub(crate) type ServerStateHook = crate::ffi::channel::ServerStateHook;
 
 /// A hostent lifecycle's result plus its timeout count, for `ares_host_callback`.
 pub(crate) type HostReply = (Result<Hostent, AresError>, c_int);
@@ -304,7 +304,7 @@ pub(crate) enum Delivery {
 fn hosts_file_lookup(st: &AsyncClient, name: &str, family: i32) -> Result<HostLookup, AresError> {
     let family_filter = AddressFamily::from_af(family).ok_or(ARES_ENOTFOUND)?;
 
-    let lookup = st.hosts().lookup(name, family_filter).ok_or(ARES_ENOTFOUND)?;
+    let lookup = st.hosts()?.lookup(name, family_filter).ok_or(ARES_ENOTFOUND)?;
     if lookup.addrs.is_empty() {
         return Err(ARES_ENOTFOUND.into());
     }

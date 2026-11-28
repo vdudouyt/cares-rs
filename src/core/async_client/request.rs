@@ -234,7 +234,7 @@ impl AsyncClient {
 
         let tries = if q.no_retry { 1 } else { q.opts.attempts };
         let (mut conn, server) =
-            self.connect_with_failover(q.qid.id(), q.server, q.use_tcp, tries).ok_or(ARES_ECONNREFUSED)?;
+            self.connect_with_failover(q.qid.id(), q.server, q.use_tcp, tries)?;
 
         // The plugins rewrite this send's copy of the packet.
         let cx = Ctx { client: self, server, use_tcp: q.use_tcp, rejections: q.rejections };
@@ -423,7 +423,7 @@ impl AsyncClient {
     /// over to the healthiest other server when a socket cannot be created, for
     /// up to `tries` servers. Returns the conn and the server it reached, or
     /// `None` once the budget is spent. Shared conns open an inbox slot for `qid`.
-    fn connect_with_failover(&self, qid: u16, preferred: ServerId, use_tcp: bool, tries: u32) -> Option<(Conn, ServerId)> {
+    fn connect_with_failover(&self, qid: u16, preferred: ServerId, use_tcp: bool, tries: u32) -> Result<(Conn, ServerId), c_int> {
         let stayopen = self.flags & ARES_FLAG_STAYOPEN != 0;
         let event_driven = self.optmask & ARES_OPT_EVENT_THREAD != 0;
         let mut s = preferred;
@@ -438,18 +438,18 @@ impl AsyncClient {
                 // Checkout-then-release: no pool guard is live while the C socket
                 // callbacks fire during creation, nor while `Conn::shared` borrows.
                 let pooled = self.shared.tcp_pool.borrow().get(s);
-                let checked_out = pooled.or_else(|| {
-                    let sock = self.rt.create_custom_socket(SocketKind::Tcp, s.bind_addr(), self.factory.clone()).ok()?;
+                let checked_out = pooled.map(Ok).unwrap_or_else(|| -> io::Result<_> {
+                    let sock = self.rt.create_custom_socket(SocketKind::Tcp, s.bind_addr(), self.factory.clone())?;
                     // `connect` runs the create callback and is optimistic for
                     // EINPROGRESS; a refusal fails this attempt, so the socket
                     // is dropped instead of pooled and the loop moves on.
-                    sock.get_ref().connect(s.tcp_addr()).ok()?;
-                    let c = TcpConn::new(sock);
+                    sock.get_ref().connect(s.tcp_addr())?;
+                    let c = TcpConn::new(sock)?;
                     if current {
                         let replaced = self.shared.tcp_pool.borrow_mut().insert(s, c.clone());
                         drop(replaced); // after the borrow: closing may fire C callbacks
                     }
-                    Some(c)
+                    Ok(c)
                 });
                 checked_out.map(|c| Conn::shared(c, qid))
             } else {
@@ -461,16 +461,16 @@ impl AsyncClient {
                     pool.pick_or_none(s, self.udp_max_queries, stayopen)
                 };
                 drop(retired);
-                let checked_out = pooled.or_else(|| {
-                    let sk = self.rt.create_custom_socket(SocketKind::Udp, s.bind_addr(), self.factory.clone()).ok()?;
+                let checked_out = pooled.map(Ok).unwrap_or_else(|| -> io::Result<_> {
+                    let sk = self.rt.create_custom_socket(SocketKind::Udp, s.bind_addr(), self.factory.clone())?;
                     // A create-callback refusal drops this socket (never
                     // pooled) and the failover loop retries with a fresh one.
-                    sk.get_ref().connect(s.udp_addr()).ok()?;
-                    let c = UdpConn::new(sk, event_driven);
+                    sk.get_ref().connect(s.udp_addr())?;
+                    let c = UdpConn::new(sk, event_driven)?;
                     if current {
                         self.shared.udp_pool.borrow_mut().insert(s, c.clone());
                     }
-                    Some(c)
+                    Ok(c)
                 });
                 checked_out.map(|c| {
                     let conn = Conn::shared_udp(c, qid);
@@ -481,15 +481,17 @@ impl AsyncClient {
                     }
                 })
             };
-            if let Some(conn) = conn {
-                return Some((conn, s));
+            match conn {
+                Ok(conn) => return Ok((conn, s)),
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(ARES_ENOMEM),
+                Err(_) => {},
             }
             if self.shared.health.borrow().len() > 1 {
                 self.shared.health.borrow_mut().record_failure(s);
                 s = self.shared.health.borrow().pick_next();
             }
         }
-        None
+        Err(ARES_ECONNREFUSED)
     }
 }
 
@@ -566,10 +568,10 @@ mod tests {
     struct TestFactory;
     impl SocketFactory for TestFactory {
         fn create_udp(&self, _bind: SocketAddr) -> io::Result<Rc<dyn crate::async_runtime::socket::Socket>> {
-            Ok(crate::mem::rc_socket(TestSock))
+            Ok(crate::mem::rc_socket(TestSock)?)
         }
         fn create_tcp(&self, _bind: SocketAddr) -> io::Result<Rc<dyn crate::async_runtime::socket::Socket>> {
-            Ok(crate::mem::rc_socket(TestSock))
+            Ok(crate::mem::rc_socket(TestSock)?)
         }
     }
 
@@ -581,7 +583,7 @@ mod tests {
             nameservers: vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), None)],
             ..SysConfig::default()
         };
-        let client = AsyncClient::build(config, crate::mem::rc_factory(TestFactory), 53, 53, Runtime::default());
+        let client = AsyncClient::build(config, crate::mem::rc_factory(TestFactory).unwrap(), 53, 53, Runtime::try_new().unwrap()).unwrap();
 
         let payload = || ByteBuf::from([0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let first = client.reserve(payload()).expect("first reserve");

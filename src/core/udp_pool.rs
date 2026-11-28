@@ -57,7 +57,7 @@ pub(crate) struct UdpConn {
 impl UdpConn {
     /// A fresh shared connection over `sock`, already created and connected by
     /// the caller outside any pool borrow so socket callbacks fire with no cell held.
-    pub(crate) fn new(sock: Rc<AsyncSocket>, event_driven: bool) -> Rc<RefCell<Self>> {
+    pub(crate) fn new(sock: Rc<AsyncSocket>, event_driven: bool) -> Result<Rc<RefCell<Self>>, crate::mem::NoMemory> {
         crate::mem::rc(RefCell::new(UdpConn {
             sock,
             inbox: HashMap::new(),
@@ -364,7 +364,7 @@ mod tests {
     use std::net::SocketAddr;
 
     fn sock(s: impl Socket + 'static) -> Rc<AsyncSocket> {
-        Runtime::new().register_socket(crate::mem::rc_socket(s))
+        Runtime::new().unwrap().register_socket(crate::mem::rc_socket(s).unwrap()).unwrap()
     }
 
     /// A waker that records whether it fired.
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn pool_respects_total_queries_not_just_waiters() {
         let mut pool = UdpPool::new();
-        let conn = UdpConn::new(sock(DummySock), false);
+        let conn = UdpConn::new(sock(DummySock), false).unwrap();
         pool.insert(ServerId::test(0), conn.clone());
 
         let (picked, retired) = pool.pick_or_none(ServerId::test(0), 2, true);
@@ -467,7 +467,7 @@ mod tests {
     #[test]
     fn release_retires_exhausted_conn_even_when_stayopen() {
         let mut pool = UdpPool::new();
-        let conn = UdpConn::new(sock(DummySock), false);
+        let conn = UdpConn::new(sock(DummySock), false).unwrap();
         pool.insert(ServerId::test(0), conn.clone());
         conn.borrow_mut().register_query(3);
         conn.borrow_mut().release(3);
@@ -483,7 +483,7 @@ mod tests {
         let uc = UdpConn::new(
             sock(QueueSock { queued: RefCell::new(VecDeque::from(vec![crate::mem::Vec::from([0x12, 0x34, 0xAA])])) }),
             false,
-        );
+        ).unwrap();
         let b = std::sync::Arc::new(Flag(Default::default()));
 
         uc.borrow_mut().register_query(0x1111);

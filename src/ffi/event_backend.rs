@@ -508,7 +508,7 @@ mod tests {
         backend.apply(changes(updates, vec![]));
         let mut seen = crate::mem::HashSet::new();
         for _ in 0..50 {
-            seen.extend(backend.wait(&wake, 100).events.iter().map(|e| e.fd));
+            seen.extend(backend.wait(&wake, 100).events.iter().map(|e| e.fd)).unwrap();
             if seen.len() == socks.len() {
                 return;
             }

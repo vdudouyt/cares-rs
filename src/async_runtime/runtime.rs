@@ -65,27 +65,25 @@ struct TaskState<E> {
     closed: Cell<bool>,
 }
 
-impl<E> Default for Runtime<E> {
-    fn default() -> Self {
-        Self {
-            reactor: Reactor::new(),
-            tasks: Tasks::Owner(crate::mem::rc(TaskState {
-                executor: Executor::default(),
-                running: Cell::new(false),
-                closed: Cell::new(false),
-            })),
-        }
-    }
-}
-
 impl Runtime<()> {
     /// Create a runtime with `()` as its cancellation status.
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new() -> Result<Self, crate::mem::NoMemory> {
+        Self::try_new()
     }
 }
 
 impl<E: 'static> Runtime<E> {
+    /// Allocate a runtime, reporting failure before publishing any state.
+    pub fn try_new() -> Result<Self, crate::mem::NoMemory> {
+        Ok(Self {
+            reactor: Reactor::new()?,
+            tasks: Tasks::Owner(crate::mem::rc(TaskState {
+                executor: Executor::default(),
+                running: Cell::new(false),
+                closed: Cell::new(false),
+            })?),
+        })
+    }
     /// A non-owning handle with the same runtime API, suitable for capturing in
     /// tasks. Handles never keep the task registry alive; once the owner is
     /// dropped, spawning returns `SpawnError::Closed` and driving is a no-op.
@@ -245,18 +243,18 @@ impl<E: 'static> Runtime<E> {
     }
 
     /// Register an existing socket with this runtime.
-    pub fn register_socket(&self, sock: Rc<dyn Socket>) -> Rc<AsyncSocket> {
-        AsyncSocket::new(sock, &self.reactor)
+    pub fn register_socket(&self, sock: Rc<dyn Socket>) -> io::Result<Rc<AsyncSocket>> {
+        Ok(AsyncSocket::new(sock, &self.reactor)?)
     }
 
     /// Create and register a UDP socket over the built-in system I/O.
     pub fn create_udp(&self, bind: SocketAddr) -> io::Result<Rc<AsyncSocket>> {
-        Ok(self.register_socket(super::system::create(SocketKind::Udp, bind)?))
+        self.register_socket(super::system::create(SocketKind::Udp, bind)?)
     }
 
     /// Create and register a TCP socket over the built-in system I/O.
     pub fn create_tcp(&self, bind: SocketAddr) -> io::Result<Rc<AsyncSocket>> {
-        Ok(self.register_socket(super::system::create(SocketKind::Tcp, bind)?))
+        self.register_socket(super::system::create(SocketKind::Tcp, bind)?)
     }
 
     /// Connect a TCP socket by `deadline`, checking `SO_ERROR` after writability.
@@ -292,7 +290,7 @@ impl<E: 'static> Runtime<E> {
             SocketKind::Tcp => factory.create_tcp(bind)?,
             SocketKind::Udp => factory.create_udp(bind)?,
         };
-        Ok(self.register_socket(sock))
+        self.register_socket(sock)
     }
 }
 
@@ -306,8 +304,8 @@ mod tests {
 
     #[test]
     fn spawn_schedules_and_completes_without_manual_polling() {
-        let rt = Runtime::new();
-        let result = crate::mem::rc(Cell::new(None));
+        let rt = Runtime::new().unwrap();
+        let result = crate::mem::rc(Cell::new(None)).unwrap();
         let delivered = result.clone();
         rt.spawn(async { 42 }, move |value| delivered.set(Some(value))).unwrap();
 
@@ -323,9 +321,9 @@ mod tests {
 
     #[test]
     fn nested_tasks_and_callback_tasks_run_in_the_same_turn() {
-        let rt = crate::mem::rc(Runtime::new());
+        let rt = crate::mem::rc(Runtime::new().unwrap()).unwrap();
         let weak = Rc::downgrade(&rt);
-        let completed = crate::mem::rc(Cell::new(0));
+        let completed = crate::mem::rc(Cell::new(0)).unwrap();
         let child_completed = completed.clone();
         let callback_rt = weak.clone();
         let callback_completed = completed.clone();
@@ -364,11 +362,11 @@ mod tests {
 
     #[test]
     fn reentrant_driving_preserves_wakes_and_allows_slot_growth() {
-        let rt = crate::mem::rc(Runtime::new());
+        let rt = crate::mem::rc(Runtime::new().unwrap()).unwrap();
         let weak = Rc::downgrade(&rt);
-        let polls = crate::mem::rc(Cell::new(0));
+        let polls = crate::mem::rc(Cell::new(0)).unwrap();
         let polled = polls.clone();
-        let completed = crate::mem::rc(Cell::new(0));
+        let completed = crate::mem::rc(Cell::new(0)).unwrap();
         let children = completed.clone();
         rt.spawn(
             poll_fn(move |cx| {
@@ -413,9 +411,9 @@ mod tests {
         #[derive(Debug, PartialEq)]
         struct Cancelled;
 
-        let rt = crate::mem::rc(Runtime::<Cancelled>::default());
+        let rt = crate::mem::rc(Runtime::<Cancelled>::try_new().unwrap()).unwrap();
         let weak = Rc::downgrade(&rt);
-        let callbacks = crate::mem::rc(Cell::new(0));
+        let callbacks = crate::mem::rc(Cell::new(0)).unwrap();
         let delivered = callbacks.clone();
         let callback_rt = weak.clone();
         rt.spawn(
@@ -450,8 +448,8 @@ mod tests {
 
     #[test]
     fn stale_wakes_cannot_poll_a_replacement_task() {
-        let rt = Runtime::new();
-        let saved = crate::mem::rc(RefCell::new(None::<Waker>));
+        let rt = Runtime::new().unwrap();
+        let saved = crate::mem::rc(RefCell::new(None::<Waker>)).unwrap();
         let waker = saved.clone();
         let mut first = true;
         rt.spawn(poll_fn(move |cx| {
@@ -469,7 +467,7 @@ mod tests {
         stale.wake_by_ref();
         rt.run_ready();
 
-        let polls = crate::mem::rc(Cell::new(0));
+        let polls = crate::mem::rc(Cell::new(0)).unwrap();
         let polled = polls.clone();
         rt.spawn(poll_fn(move |_| {
             polled.set(polled.get() + 1);
@@ -504,20 +502,20 @@ mod tests {
     fn process_drives_io_and_shutdown_removes_timer_registrations() {
         // Exercise both host readiness APIs with the same assertions.
         for indexed in [false, true] {
-            let rt = Runtime::new();
+            let rt = Runtime::new().unwrap();
             let now = Instant::now();
             let deadline = now + Duration::from_secs(60);
             let timer = rt.timer_at(deadline);
-            let cancellations = crate::mem::rc(Cell::new(0));
+            let cancellations = crate::mem::rc(Cell::new(0)).unwrap();
             let cancelled = cancellations.clone();
             rt.spawn(timer, move |result| {
                 assert!(matches!(result, Err(())));
                 cancelled.set(cancelled.get() + 1);
             }).unwrap();
 
-            let sock = rt.register_socket(crate::mem::rc_socket(TestSocket));
+            let sock = rt.register_socket(crate::mem::rc_socket(TestSocket).unwrap()).unwrap();
             let socket = Rc::downgrade(&sock);
-            let received = crate::mem::rc(Cell::new(None));
+            let received = crate::mem::rc(Cell::new(None)).unwrap();
             let result = received.clone();
             rt.spawn(async move {
                 let mut buf = [0];
@@ -549,9 +547,9 @@ mod tests {
 
     #[test]
     fn already_due_timer_completes_and_releases_its_task() {
-        let rt = Runtime::new();
+        let rt = Runtime::new().unwrap();
         let now = Instant::now();
-        let completed = crate::mem::rc(Cell::new(false));
+        let completed = crate::mem::rc(Cell::new(false)).unwrap();
         let result = completed.clone();
         rt.spawn(rt.timer_at(now), move |value| {
             assert!(matches!(value, Ok(Ok(()))));
@@ -565,9 +563,9 @@ mod tests {
 
     #[test]
     fn dropping_runtime_releases_pending_tasks_and_their_io_state() {
-        let rt = Runtime::new();
+        let rt = Runtime::new().unwrap();
         let reactor = Rc::downgrade(&rt.reactor);
-        let sock = rt.register_socket(crate::mem::rc_socket(TestSocket));
+        let sock = rt.register_socket(crate::mem::rc_socket(TestSocket).unwrap()).unwrap();
         let socket = Rc::downgrade(&sock);
         let timer = rt.timer_at(Instant::now() + Duration::from_secs(60));
         rt.spawn(async move {
@@ -584,11 +582,11 @@ mod tests {
 
     #[test]
     fn handles_share_scheduling_without_retaining_the_owner() {
-        let rt = Runtime::new();
+        let rt = Runtime::new().unwrap();
         let handle = rt.handle();
         let child_handle = handle.handle();
         let state = Rc::downgrade(&rt.task_state().unwrap());
-        let dropped = crate::mem::rc(());
+        let dropped = crate::mem::rc(()).unwrap();
         let held = dropped.clone();
         handle.spawn(async move {
             let _held = held;
@@ -608,9 +606,9 @@ mod tests {
 
     #[test]
     fn cancellation_snapshot_survives_reentry_and_slot_reuse() {
-        let rt = Runtime::<u8>::default();
+        let rt = Runtime::<u8>::try_new().unwrap();
         let handle = rt.handle();
-        let results = crate::mem::rc(RefCell::new(Vec::new()));
+        let results = crate::mem::rc(RefCell::new(Vec::new())).unwrap();
         let delivered = results.clone();
         rt.spawn(pending::<()>(), move |result| {
             delivered.borrow_mut().push((0, result));
@@ -639,8 +637,8 @@ mod tests {
 
     #[test]
     fn self_waking_task_is_bounded_and_requests_an_immediate_next_turn() {
-        let rt = Runtime::new();
-        let polls = crate::mem::rc(Cell::new(0));
+        let rt = Runtime::new().unwrap();
+        let polls = crate::mem::rc(Cell::new(0)).unwrap();
         let polled = polls.clone();
         rt.spawn(poll_fn(move |cx| {
             polled.set(polled.get() + 1);
@@ -660,10 +658,10 @@ mod tests {
     #[test]
     fn process_can_skip_non_fd_timers() {
         for indexed in [false, true] {
-            let rt = Runtime::new();
+            let rt = Runtime::new().unwrap();
             let when = Instant::now() + Duration::from_secs(60);
             let mut timer = Box::pin(rt.timer_at(when));
-            let polls = crate::mem::rc(Cell::new(0));
+            let polls = crate::mem::rc(Cell::new(0)).unwrap();
             let polled = polls.clone();
             rt.spawn(poll_fn(move |cx| {
                 polled.set(polled.get() + 1);

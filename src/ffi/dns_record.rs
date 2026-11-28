@@ -245,7 +245,7 @@ pub(crate) fn record_into_raw(rec: ares_dns_record_t) -> Result<*mut ares_dns_re
     // Transfer ownership to the C handle. `ares_dns_record_destroy` restores
     // this Box with the same allocator; no Rust reference escapes this call.
     // Box::into_raw only accepts the global allocator; use our own leak.
-    Ok(crate::mem::into_raw(crate::mem::boxed(rec)?))
+    Ok(crate::mem::new_raw(rec)?)
 }
 
 /// Duplicate a DNS record via serialize/parse round-trip.

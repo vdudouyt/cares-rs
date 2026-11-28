@@ -83,7 +83,7 @@ mod tests {
 
     #[test]
     fn concurrent_leases_are_distinct_and_released_on_drop() {
-        let sh = ChannelShared::new();
+        let sh = ChannelShared::new().unwrap();
         let a = QidLease::reserve(&sh).unwrap();
         let b = QidLease::reserve(&sh).unwrap();
         assert_ne!(a.id(), b.id());
@@ -99,8 +99,8 @@ mod tests {
     // unsafe code: native runs cover it in milliseconds.
     #[cfg_attr(miri, ignore)]
     fn exhaustion_returns_none_and_a_release_makes_room() {
-        let sh = ChannelShared::new();
-        sh.qids.borrow_mut().in_flight.extend(0..=u16::MAX);
+        let sh = ChannelShared::new().unwrap();
+        sh.qids.borrow_mut().in_flight.extend(0..=u16::MAX).unwrap();
         assert!(QidLease::reserve(&sh).is_none());
         sh.qids.borrow_mut().in_flight.remove(&4242);
         let lease = QidLease::reserve(&sh).unwrap();

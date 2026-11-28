@@ -8,7 +8,7 @@ struct State { refs: AtomicUsize, ready: AtomicBool }
 
 impl ReadyFlag {
     pub(crate) fn new() -> Result<Self, super::NoMemory> {
-        let ptr = super::into_raw(super::boxed(State { refs: AtomicUsize::new(1), ready: AtomicBool::new(true) })?);
+        let ptr = super::new_raw(State { refs: AtomicUsize::new(1), ready: AtomicBool::new(true) })?;
         // A RawWaker owns one reference; its vtable maintains thread-safe counts.
         Ok(Self(unsafe { Waker::from_raw(RawWaker::new(ptr.cast(), &VTABLE)) }))
     }

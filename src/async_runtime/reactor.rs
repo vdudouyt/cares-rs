@@ -215,7 +215,7 @@ pub(super) struct Reactor {
 }
 
 impl Reactor {
-    pub fn new() -> Rc<Self> {
+    pub fn new() -> Result<Rc<Self>, crate::mem::NoMemory> {
         crate::mem::rc(Reactor {
             // Starts above every direction's initial tick (0), so a fresh
             // source never looks reported in the current turn.
@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn ready_completes_only_after_a_newer_event() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let src = r.insert_io(7);
         let (count, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
@@ -619,7 +619,7 @@ mod tests {
 
     #[test]
     fn ready_registered_after_event_waits_for_next_turn() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let src = r.insert_io(7);
         let (_c, w) = counter();
         let mut first = Box::pin(Ready::new(r.clone(), src, READ));
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn dropping_waiters_clears_interest_and_deadline() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let src = r.insert_io(9);
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, WRITE));
@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn skip_timeouts_leaves_due_timer_unwoken() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let (count, w) = counter();
         // Far enough out that the real clock can't reach it even under Miri;
         // expiry is then driven by the synthetic `now` handed to `advance_timers`.
@@ -668,7 +668,7 @@ mod tests {
 
     #[test]
     fn one_event_wakes_every_waiter_on_a_shared_fd() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let src = r.insert_io(4);
         let (ca, wa) = counter();
         let (cb, wb) = counter();
@@ -683,7 +683,7 @@ mod tests {
 
     #[test]
     fn removed_source_reports_no_interest() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let src = r.insert_io(3);
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn set_ready_fds_wakes_only_the_named_fd_and_direction() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let (a, b) = (r.insert_io(5), r.insert_io(6));
         let (ca, wa) = counter();
         let (cb, wb) = counter();
@@ -716,7 +716,7 @@ mod tests {
 
     #[test]
     fn change_log_is_off_until_enabled() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let src = r.insert_io(3);
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
@@ -729,7 +729,7 @@ mod tests {
 
     #[test]
     fn change_log_reports_current_interest_once() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         r.enable_change_tracking();
         let src = r.insert_io(8);
         let (_c, w) = counter();
@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn enabling_the_log_reports_existing_sources() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let src = r.insert_io(2);
         let (_c, w) = counter();
         let mut rd = Box::pin(Ready::new(r.clone(), src, READ));
@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn recycled_fd_number_gets_a_new_generation() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let first = r.insert_io(4);
         r.remove_io(&first);
         let second = r.insert_io(4);
@@ -784,7 +784,7 @@ mod tests {
 
     #[test]
     fn stale_source_and_waiter_cannot_modify_reused_slot() {
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         r.enable_change_tracking();
         let first = r.insert_io(4);
         let mut old_waiter = Box::pin(Ready::new(r.clone(), first, READ));
@@ -817,7 +817,7 @@ mod tests {
     fn set_ready_fds_with_cost_scales_with_ready_fds_not_sources() {
         let sources: i32 = 20_000;
         let ready_fds: i32 = 200;
-        let r = Reactor::new();
+        let r = Reactor::new().unwrap();
         let (_c, w) = counter();
         let held: Vec<_> = (0..sources)
             .map(|fd| {
@@ -914,7 +914,7 @@ mod tests {
         let (seeds, steps) = if cfg!(miri) { (6u64, 150) } else { (300, 400) };
         for seed in 1..=seeds {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-            let r = Reactor::new();
+            let r = Reactor::new().unwrap();
             let mut live: Vec<Live> = Vec::new();
             let mut shadow = Shadow::new();
             let enable_at = rng.next(steps / 6);

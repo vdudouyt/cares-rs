@@ -65,7 +65,7 @@ pub(crate) struct TcpConn {
 impl TcpConn {
     /// A fresh shared connection over `sock`, already created and connected by
     /// the caller outside any pool borrow so socket callbacks fire with no cell held.
-    pub(crate) fn new(sock: Rc<AsyncSocket>) -> Rc<RefCell<Self>> {
+    pub(crate) fn new(sock: Rc<AsyncSocket>) -> Result<Rc<RefCell<Self>>, crate::mem::NoMemory> {
         crate::mem::rc(RefCell::new(TcpConn { sock, rbuf: ByteBuf::new(), inbox: HashMap::new() }))
     }
 
@@ -238,7 +238,7 @@ mod tests {
     /// `release` frees only its own query's slot.
     #[test]
     fn release_frees_only_its_slot() {
-        let mut tc = TcpConn { sock: Runtime::new().register_socket(crate::mem::rc_socket(DummySock)), rbuf: ByteBuf::new(), inbox: HashMap::new() };
+        let mut tc = TcpConn { sock: Runtime::new().unwrap().register_socket(crate::mem::rc_socket(DummySock).unwrap()).unwrap(), rbuf: ByteBuf::new(), inbox: HashMap::new() };
         tc.register_query(7);
         tc.register_query(9);
         assert!(tc.has_waiter(7) && tc.has_waiter(9));

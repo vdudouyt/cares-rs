@@ -159,6 +159,8 @@ pub const ARES_FLAG_DNS0x20: c_int = 1 << 10;
 /// `out_channel` must be non-null; `options` must be NULL or a valid `ares_options` consistent with `optmask`.
 #[no_mangle]
 pub unsafe extern "C" fn ares_init_options(out_channel: *mut Channel, options: *const ares_options, optmask: c_int) -> c_int {
+    if out_channel.is_null() { return ARES_ENODATA; }
+    unsafe { *out_channel = std::ptr::null_mut() };
     // Upstream allows NULL options only when optmask == 0; otherwise ARES_ENODATA.
     if options.is_null() && optmask != 0 {
         return ARES_ENODATA;
@@ -174,7 +176,10 @@ pub unsafe extern "C" fn ares_init_options(out_channel: *mut Channel, options: *
     };
     match init_options_from(optmask, options, options_supplied) {
         Ok(channeldata) => {
-            let channel = crate::mem::into_raw(crate::mem::boxed_infallible(channeldata));
+            let channel = match crate::mem::new_raw(channeldata) {
+                Ok(ptr) => ptr,
+                Err(_) => return ARES_ENOMEM,
+            };
             let event_mode = unsafe { (*channel).event_mode.get() };
             if event_mode && !crate::ffi::event_thread::start(channel) {
                 unsafe { crate::mem::drop_box(channel) };
@@ -305,12 +310,12 @@ fn init_options_from(
     } else {
         None
     };
-    let channeldata = ChannelData::new_unfinalized(resolvconf.as_deref());
+    let channeldata = ChannelData::new_unfinalized(resolvconf.as_deref()).map_err(|e| e.code())?;
     channeldata.event_mode.set(optmask & ARES_OPT_EVENT_THREAD != 0);
     if channeldata.event_mode.get() {
         channeldata.evsys.set(options.evsys);
     }
-    channeldata.state.borrow_mut().apply_options(optmask, decoded);
+    channeldata.state.borrow_mut().apply_options(optmask, decoded).map_err(|e| e.code())?;
     // Upstream `init_by_defaults`: with ARES_FLAG_NO_DFLT_SVR and no nameserver
     // configured there is nothing to resolve with, so initialization fails
     // rather than handing back a channel that can only return ENOSERVER.
@@ -321,17 +326,17 @@ fn init_options_from(
             return Err(ARES_ENOSERVER);
         }
     }
-    install_socket_options(&channeldata, optmask, options);
+    install_socket_options(&channeldata, optmask, options)?;
     Ok(channeldata)
 }
 
 /// Apply the socket state callback and refresh the socket configuration.
-fn install_socket_options(channeldata: &ChannelData, optmask: c_int, options: &ares_options) {
+fn install_socket_options(channeldata: &ChannelData, optmask: c_int, options: &ares_options) -> Result<(), c_int> {
     if optmask & ARES_OPT_SOCK_STATE_CB != 0 {
         channeldata.sock_state_cb.set(options.sock_state_cb);
         channeldata.sock_state_cb_data.set(options.sock_state_cb_data);
     }
-    channeldata.refresh_socket_config();
+    channeldata.refresh_socket_config().map_err(|e| e.code())
 }
 
 /// Report the stored socket state callback. `out` is a raw pointer because the

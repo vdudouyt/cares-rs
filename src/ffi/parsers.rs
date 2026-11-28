@@ -50,30 +50,50 @@ use crate::core::response::{
 use crate::ffi::convert::malloc_bytes;
 
 /// Build the C hostent graph from a core blueprint; all policy decisions were made in core.
-pub(crate) unsafe fn build_hostent(bp: Hostent) -> *mut libc::hostent {
-    let mut addrlist: crate::mem::Vec<*mut i8> = crate::mem::Vec::new();
-    if bp.raw_addrs.is_empty() {
-        addrlist.extend(bp.addrs.iter().map(|ip| {
-            let raw = match ip {
-                IpAddr::V4(v4) => crate::mem::ByteBuf::from(v4.octets()),
-                IpAddr::V6(v6) => crate::mem::ByteBuf::from(v6.octets()),
-            };
-            crate::mem::into_raw(raw.into_boxed_slice()) as *mut i8
-        }));
-    } else {
-        // Explicit raw addresses already have exactly `h_length` bytes;
-        // `ares_free_hostent` reconstructs the same slice length.
-        addrlist.extend(bp.raw_addrs.into_iter().map(|raw| crate::mem::into_raw(raw) as *mut i8));
+pub(crate) unsafe fn build_hostent(bp: Hostent) -> Result<*mut libc::hostent, c_int> {
+    struct Building(*mut libc::hostent);
+    impl Drop for Building { fn drop(&mut self) { unsafe { free_hostent(self.0) }; } }
+    fn array(count: usize) -> Result<*mut *mut i8, c_int> {
+        let values = fallible_collections2::Vec::from_elem_in(
+            std::ptr::null_mut::<i8>(), count.checked_add(1).ok_or(ARES_ENOMEM)?, crate::mem::allocator(),
+        ).map_err(|_| ARES_ENOMEM)?;
+        let values = values.into_boxed_slice().map_err(|_| ARES_ENOMEM)?;
+        let ptr = crate::mem::into_raw(values)? as *mut *mut i8;
+        if ptr.is_null() { Err(ARES_ENOMEM) } else { Ok(ptr) }
     }
-    let aliases: crate::mem::Vec<*mut i8> = bp.aliases.into_iter().map(|c| c.into_raw()).collect();
-    let hostent = libc::hostent {
-        h_name: bp.name.into_raw(),
-        h_aliases: unsafe { cnullterminated::from_vec(aliases) },
-        h_addrtype: bp.addrtype,
-        h_length: bp.length as c_int,
-        h_addr_list: unsafe { cnullterminated::from_vec(addrlist) },
-    };
-    crate::mem::into_raw(crate::mem::boxed_infallible(hostent))
+    let graph = Building(crate::mem::new_raw(libc::hostent {
+        h_name: std::ptr::null_mut(), h_aliases: std::ptr::null_mut(),
+        h_addrtype: bp.addrtype, h_length: bp.length as _, h_addr_list: std::ptr::null_mut(),
+    })?);
+    unsafe {
+        (*graph.0).h_name = bp.name.into_raw();
+        (*graph.0).h_aliases = array(bp.aliases.len())?;
+        for (i, alias) in bp.aliases.into_iter().enumerate() { *(*graph.0).h_aliases.add(i) = alias.into_raw(); }
+        let count = if bp.raw_addrs.is_empty() { bp.addrs.len() } else { bp.raw_addrs.len() };
+        (*graph.0).h_addr_list = array(count)?;
+        if bp.raw_addrs.is_empty() {
+            for (i, ip) in bp.addrs.iter().enumerate() {
+                let mut bytes = [0u8; 16];
+                let len = match ip {
+                    IpAddr::V4(v) => { bytes[..4].copy_from_slice(&v.octets()); 4 }
+                    IpAddr::V6(v) => { bytes.copy_from_slice(&v.octets()); 16 }
+                };
+                let raw = fallible_collections2::Box::from_slice_in(&bytes[..len], crate::mem::allocator()).map_err(|_| ARES_ENOMEM)?;
+                let ptr = crate::mem::into_raw(raw)? as *mut i8;
+                if ptr.is_null() { return Err(ARES_ENOMEM); }
+                *(*graph.0).h_addr_list.add(i) = ptr;
+            }
+        } else {
+            for (i, raw) in bp.raw_addrs.into_iter().enumerate() {
+                let ptr = crate::mem::into_raw(raw)? as *mut i8;
+                if ptr.is_null() { return Err(ARES_ENOMEM); }
+                *(*graph.0).h_addr_list.add(i) = ptr;
+            }
+        }
+    }
+    let ptr = graph.0;
+    std::mem::forget(graph);
+    Ok(ptr)
 }
 
 
@@ -192,7 +212,7 @@ where T1: RRParser<'a> + IntoAresData<T2>, T2: DataType
     }
     let reply = reply.ok_or(ARES_ENODATA)?;
     let aresdata: AresData<T2> = AresData { data_type: T2::datatype(), data: reply };
-    let aresdata = crate::mem::into_raw(crate::mem::boxed(aresdata)?);
+    let aresdata = crate::mem::new_raw(aresdata)?;
     // SAFETY: `aresdata` is the live, uniquely owned box just leaked above.
     unsafe { Ok(&mut (*aresdata).data as *mut _) }
 }
@@ -271,7 +291,10 @@ pub unsafe extern "C" fn ares_parse_ns_reply(abuf: *const u8, alen: c_int, out: 
         Ok(hostent) => {
             if !out.is_null() {
                 // SAFETY: `out` is a valid writable pointer by contract.
-                unsafe { *out = build_hostent(hostent) };
+                match unsafe { build_hostent(hostent) } {
+                    Ok(ptr) => unsafe { *out = ptr },
+                    Err(e) => { unsafe { *out = std::ptr::null_mut() }; return e; }
+                }
             }
             ARES_SUCCESS
         }
@@ -314,7 +337,14 @@ pub(crate) unsafe fn parse_to_hostent<T: AddrTTL>(expected_record_type: u16, abu
             unsafe { *out_naddrttls = pairs.len() as c_int };
         }
         if !out.is_null() {
-            unsafe { *out = build_hostent(Hostent::from_parsed(res, family)); }
+            match unsafe { build_hostent(Hostent::from_parsed(res, family)) } {
+                Ok(ptr) => unsafe { *out = ptr },
+                Err(e) => {
+                    unsafe { *out = std::ptr::null_mut() };
+                    if !out_naddrttls.is_null() { unsafe { *out_naddrttls = 0 }; }
+                    return e;
+                }
+            }
         }
         ARES_SUCCESS
     };
@@ -363,12 +393,12 @@ pub unsafe extern "C" fn ares_parse_ptr_reply(abuf: *const u8, alen: c_int, addr
         };
         let length = addrlen.max(0) as usize;
         unsafe {
-            Ok(build_hostent(Hostent::from_parsed_explicit(
+            build_hostent(Hostent::from_parsed_explicit(
                 addr_records,
                 family,
                 length,
                 raw_addr,
-            )))
+            ))
         }
     };
     unsafe { ares_fn_wrapper(out, build) }

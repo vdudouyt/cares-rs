@@ -15,10 +15,10 @@ impl<T: CLinkedList + DataType> ReplyList<T> {
     pub(crate) fn is_empty(&self) -> bool { self.head.is_null() }
     pub(crate) fn push(&mut self, data: T) -> Result<(), i32> {
         if self.head.is_null() {
-            self.head = crate::mem::into_raw(crate::mem::boxed(AresData { data_type: T::datatype(), data })?);
+            self.head = crate::mem::new_raw(AresData { data_type: T::datatype(), data })?;
             self.tail = unsafe { &mut (*self.head).data };
         } else {
-            let node = crate::mem::into_raw(crate::mem::boxed(data)?);
+            let node = crate::mem::new_raw(data)?;
             unsafe { *(*self.tail).next() = node };
             self.tail = node;
         }

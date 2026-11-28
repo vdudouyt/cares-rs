@@ -2,7 +2,6 @@ pub mod ares_data;
 mod ares_hostent;
 pub mod ares_options;
 pub mod ares_socket;
-mod cnullterminated;
 mod clinkedlist;
 pub mod dns_record;
 pub mod error;
@@ -28,7 +27,7 @@ use std::io::Cursor;
 
 mod addrinfo;
 mod convert;
-mod channel;
+pub(crate) mod channel;
 mod event_backend;
 mod event_thread;
 mod lookups;

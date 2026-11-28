@@ -138,7 +138,7 @@ fn poll_fds(interests: &[(i32, bool)]) -> Vec<libc::pollfd> {
 }
 
 fn run_client(server: SocketAddr, name: &str) -> io::Result<()> {
-    let runtime = Runtime::new();
+    let runtime = Runtime::new()?;
     let done = Rc::new(Cell::new(false));
     let reply: Reply = Rc::new(RefCell::new(None));
 

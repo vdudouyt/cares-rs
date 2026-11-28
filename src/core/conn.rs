@@ -264,8 +264,8 @@ mod tests {
     /// Dropping a `Conn` frees exactly its own shared-conn slot (RAII).
     #[test]
     fn shared_conn_releases_slot_on_drop() {
-        let rt = Runtime::new();
-        let tc = TcpConn::new(rt.register_socket(crate::mem::rc_socket(AlwaysReadable { fd: 5 })));
+        let rt = Runtime::new().unwrap();
+        let tc = TcpConn::new(rt.register_socket(crate::mem::rc_socket(AlwaysReadable { fd: 5 }).unwrap()).unwrap()).unwrap();
 
         let a = Conn::shared(tc.clone(), 7);
         let b = Conn::shared(tc.clone(), 9);
@@ -288,10 +288,10 @@ mod tests {
         let mut window = Duration::from_millis(3);
         let mut trial = 0;
         while trial < 20 {
-            let rt = Runtime::new();
-            let sock: Rc<dyn Socket> = crate::mem::rc_socket(AlwaysReadable { fd: 42 });
+            let rt = Runtime::new().unwrap();
+            let sock: Rc<dyn Socket> = crate::mem::rc_socket(AlwaysReadable { fd: 42 }).unwrap();
             // Tag 0xABAB: the datagram AlwaysReadable yields routes to us.
-            let mut conn = Conn::shared_udp(UdpConn::new(rt.register_socket(sock), false), 0xABAB);
+            let mut conn = Conn::shared_udp(UdpConn::new(rt.register_socket(sock).unwrap(), false).unwrap(), 0xABAB);
             let mut cx = Context::from_waker(Waker::noop());
             // Register the read arm, report the fd readable, then let the
             // deadline pass: on the next poll both arms are ready.

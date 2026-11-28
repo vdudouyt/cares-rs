@@ -33,7 +33,7 @@ pub struct AsyncSocket {
 }
 
 impl AsyncSocket {
-    pub(super) fn new(sock: Rc<dyn Socket>, reactor: &Rc<Reactor>) -> Rc<Self> {
+    pub(super) fn new(sock: Rc<dyn Socket>, reactor: &Rc<Reactor>) -> Result<Rc<Self>, crate::mem::NoMemory> {
         let source = reactor.insert_io(sock.as_raw_fd());
         crate::mem::rc(AsyncSocket { source, reactor: reactor.clone(), read_tick: Cell::new(None), sock })
     }
@@ -203,10 +203,10 @@ mod tests {
 
     #[test]
     fn readable_this_turn_needs_a_report_and_is_consumed_by_a_read() {
-        let r = Reactor::new();
-        let counting = crate::mem::rc(Counting { reads: Cell::new(0) });
+        let r = Reactor::new().unwrap();
+        let counting = crate::mem::rc(Counting { reads: Cell::new(0) }).unwrap();
         let sock = crate::mem::rc_socket_rc(counting.clone());
-        let a = AsyncSocket::new(sock.clone(), &r);
+        let a = AsyncSocket::new(sock.clone(), &r).unwrap();
         assert!(!a.readable_this_turn(), "no report yet (C1)");
 
         let mut rd = Box::pin(a.readable());
@@ -226,8 +226,8 @@ mod tests {
 
     #[test]
     fn dropping_async_deregisters_its_fd() {
-        let r = Reactor::new();
-        let a = AsyncSocket::new(crate::mem::rc_socket(Counting { reads: Cell::new(0) }), &r);
+        let r = Reactor::new().unwrap();
+        let a = AsyncSocket::new(crate::mem::rc_socket(Counting { reads: Cell::new(0) }).unwrap(), &r).unwrap();
         let mut rd = Box::pin(a.writable());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(rd.as_mut().poll(&mut cx).is_pending());

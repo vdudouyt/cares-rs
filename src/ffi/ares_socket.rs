@@ -63,7 +63,7 @@ fn install_socket_functions(
     user_data: *mut c_void,
 ) {
     let factory = CSocketFactory::with_funcs(funcs.clone(), user_data, &channeldata.socket_factory.borrow());
-    channeldata.apply_socket_factory(factory);
+    if let Ok(factory) = factory { channeldata.apply_socket_factory(factory); }
 }
 
 /// Extended socket functions (c-ares 1.34.6), mapped onto `AresSocketFunctions` internally.
@@ -131,6 +131,7 @@ fn install_socket_functions_ex(
         aif_indextoname: ex.aif_indextoname,
     };
     let factory = CSocketFactory::with_ex_funcs(basic, exfuncs, user_data, &channeldata.socket_factory.borrow());
+    let factory = match factory { Ok(factory) => factory, Err(_) => return crate::ffi::error::ARES_ENOMEM };
     channeldata.apply_socket_factory(factory);
     crate::ffi::error::ARES_SUCCESS
 }
@@ -448,7 +449,7 @@ impl Drop for CSocket {
 
 impl CSocketFactory {
     /// New function table; socket-state callbacks are an independent setting, so carry them over.
-    pub(crate) fn with_funcs(funcs: AresSocketFunctions, user_data: *mut c_void, prev: &CSocketFactory) -> Rc<Self> {
+    pub(crate) fn with_funcs(funcs: AresSocketFunctions, user_data: *mut c_void, prev: &CSocketFactory) -> Result<Rc<Self>, crate::mem::NoMemory> {
         crate::mem::rc(Self {
             funcs,
             user_data,
@@ -468,7 +469,7 @@ impl CSocketFactory {
         ex: ExFuncs,
         user_data: *mut c_void,
         prev: &CSocketFactory,
-    ) -> Rc<Self> {
+    ) -> Result<Rc<Self>, crate::mem::NoMemory> {
         crate::mem::rc(Self {
             funcs,
             user_data,
@@ -483,7 +484,7 @@ impl CSocketFactory {
     }
 
     /// Copy socket-option / local-bind / state-callback settings into a rebuilt factory.
-    pub(crate) fn with_config(&self, socket: SocketConfig) -> Rc<Self> {
+    pub(crate) fn with_config(&self, socket: SocketConfig) -> Result<Rc<Self>, crate::mem::NoMemory> {
         crate::mem::rc(Self {
             funcs: self.funcs.clone(),
             user_data: self.user_data,
@@ -497,7 +498,7 @@ impl CSocketFactory {
         })
     }
 
-    pub fn with_create_cb(&self, cb: ares_sock_create_callback, arg: *mut c_void) -> Rc<Self> {
+    pub fn with_create_cb(&self, cb: ares_sock_create_callback, arg: *mut c_void) -> Result<Rc<Self>, crate::mem::NoMemory> {
         crate::mem::rc(Self {
             funcs: self.funcs.clone(),
             user_data: self.user_data,
@@ -511,7 +512,7 @@ impl CSocketFactory {
         })
     }
 
-    pub fn with_config_cb(&self, cb: ares_sock_config_callback, arg: *mut c_void) -> Rc<Self> {
+    pub fn with_config_cb(&self, cb: ares_sock_config_callback, arg: *mut c_void) -> Result<Rc<Self>, crate::mem::NoMemory> {
         crate::mem::rc(Self {
             funcs: self.funcs.clone(),
             user_data: self.user_data,
@@ -590,7 +591,7 @@ impl CSocketFactory {
             notified_create: Cell::new(false),
             pending_write_cb: self.socket.pending_write_cb,
             pending_write_arg: self.socket.pending_write_arg,
-        });
+        })?;
         // Apply settings then the configure callback; any failure drops `sock`,
         // closing the fd via CSocket::drop -> aclose and surfacing ECONNREFUSED.
         self.configure(fd, addr.is_ipv4(), socket_type == SOCK_STREAM)?;

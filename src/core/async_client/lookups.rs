@@ -15,7 +15,7 @@ impl AsyncClient {
 
     /// ares_gethostbyaddr: hosts-file reverse lookup, then a single PTR query.
     pub(crate) async fn gethostbyaddr(self, ip: IpAddr, family: c_int) -> HostReply {
-        if let Some(lookup) = self.hostsfile().reverse_lookup(ip) {
+        if let Some(lookup) = self.hostsfile().and_then(|h| h.reverse_lookup(ip)) {
             return (Ok(Hostent::from_lookup(lookup)), 0);
         }
 
@@ -81,7 +81,7 @@ impl AsyncClient {
 
         // ares_getnameinfo delegates the host lookup to ares_gethostbyaddr,
         // which consults the hosts file before issuing a PTR query.
-        if let Some(lookup) = self.hostsfile().reverse_lookup(addr.ip) {
+        if let Some(lookup) = self.hostsfile().and_then(|h| h.reverse_lookup(addr.ip)) {
             let Ok(name) = CString::new(lookup.canonical) else {
                 return NameinfoReply {
                     status: crate::ffi::error::ARES_EBADSTR.into(),
