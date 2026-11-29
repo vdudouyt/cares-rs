@@ -116,11 +116,17 @@ pub unsafe extern "C" fn ares_search(channel: Channel, name: *const c_char, dnsc
 }
 
 /// # Safety
-/// `channel` must be a valid channel and `name` a valid NUL-terminated C string.
+/// `channel` must be a valid channel; `name` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn ares_query(channel: Channel, name: *const c_char, dnsclass: c_int, dnstype: c_int, callback: ares_callback, arg: *mut c_void) {
     let Some(callback) = callback else { return; };
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return; };
+    // Upstream DefensiveCoding: a NULL name reports EFORMERR through the
+    // callback rather than dereferencing it.
+    if name.is_null() {
+        on_raw_reply(callback, arg, Err(ARES_EFORMERR));
+        return;
+    }
     let name = unsafe { cstr_lossy(name) };
     let payload = { channeldata.state.borrow().query_payload(name, dnstype as u32, dnsclass as u32) };
     match payload {
@@ -182,9 +188,13 @@ fn query_dnsrec_record(
             return status;
         }
     };
-    // Cache probe: hoisted so the cache RefMut drops before the C callback;
-    // holding it across a re-entrant cache access would panic
-    // (tests/reentrant_callback.rs).
+    // Cache probe: both RefCell guards must drop before any C callback can
+    // fire in the error arms below — a re-entrant mutating call (upstream
+    // documents callbacks may call back into the channel) would otherwise hit
+    // a live `Ref`/`RefMut` and panic out through the FFI boundary
+    // (tests/reentrant_callback.rs, tests/query_dnsrec_oom_reentry.rs).
+    // Match-scrutinee temporaries live through the arms, so the borrows are
+    // computed in their own statements first.
     let cache_key = match CacheKey::new(
         name,
         dnstype as u16,
@@ -450,6 +460,43 @@ fn service_port_or_callback(
     }
 }
 
+/// The address(es) for a NULL-node `ares_getaddrinfo` call (upstream
+/// `ares_append_nulladdr`): the wildcard with `AI_PASSIVE`, the loopback
+/// without, for each requested family; IPv6 before IPv4 for `AF_UNSPEC`.
+/// An unsupported family reports `ARES_ENOTIMP` like the named path.
+fn null_node_addrinfo(
+    ai_family: c_int,
+    ai_flags: c_int,
+    socktype: c_int,
+    protocol: c_int,
+) -> Result<AddrInfoOut, c_int> {
+    let families: &[c_int] = match ai_family {
+        libc::AF_INET => &[libc::AF_INET],
+        libc::AF_INET6 => &[libc::AF_INET6],
+        libc::AF_UNSPEC => &[libc::AF_INET6, libc::AF_INET],
+        _ => return Err(ARES_ENOTIMP),
+    };
+    let wildcard = ai_flags & crate::ffi::ARES_AI_PASSIVE != 0;
+    let mut records: crate::mem::Vec<crate::core::packets::AddrRecord> = crate::mem::empty_vec();
+    for &family in families {
+        let ip = match (family, wildcard) {
+            (libc::AF_INET, true) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            (libc::AF_INET, false) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            (_, true) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            (_, false) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        };
+        records.push(crate::core::packets::AddrRecord { ip, ttl: 0 }).map_err(|_| ARES_ENOMEM)?;
+    }
+    Ok(AddrInfoOut::success(
+        crate::mem::string(),
+        records,
+        crate::mem::empty_vec(),
+        socktype,
+        protocol,
+        0,
+    ))
+}
+
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ares_getaddrinfo(
@@ -468,6 +515,17 @@ pub unsafe extern "C" fn ares_getaddrinfo(
     let Some(port) = service_port_or_callback(service, ai_flags, callback, arg) else {
         return;
     };
+
+    // A NULL node is the documented POSIX service-only lookup (upstream
+    // `ares_append_nulladdr`): AI_PASSIVE yields the wildcard address of each
+    // requested family, anything else the loopback address; no DNS query runs.
+    if name.is_null() {
+        match null_node_addrinfo(ai_family, ai_flags, ai_socktype, ai_protocol) {
+            Ok(out) => on_addrinfo_reply(callback, arg, port, Ok(out)),
+            Err(status) => on_addrinfo_reply(callback, arg, port, Err(status)),
+        }
+        return;
+    }
 
     // A synchronous preflight hit (IP literal / hosts file) fires re-entrantly.
     let hostname_raw = unsafe { cstr_lossy(name) };

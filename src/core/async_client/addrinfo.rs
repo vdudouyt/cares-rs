@@ -501,7 +501,7 @@ pub(crate) struct AddrInfoOut {
 }
 
 impl AddrInfoOut {
-    fn success(
+    pub(crate) fn success(
         name: String,
         records: Vec<AddrRecord>,
         cnames: Vec<CnameEntry>,
