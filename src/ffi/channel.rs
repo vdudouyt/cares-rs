@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::core::async_client::{normalize_port, AsyncClient, ServerSpec};
-use crate::core::fds::{clamp_timeout, getsock_mask, nfds, TimeoutChoice};
+use crate::core::fds::{clamp_timeout, getsock_mask, TimeoutChoice};
 use crate::async_runtime::Runtime;
 use crate::ffi::ares_options::{ares_sock_state_cb, ARES_OPT_SORTLIST};
 use crate::ffi::ares_socket::SocketConfig;
@@ -196,6 +196,11 @@ impl ChannelData {
         let rf: &libc::fd_set = &*read_fds;
         let wf: &libc::fd_set = &*write_fds;
         self.turn(skip_timeouts, |fd, writable| {
+            // An out-of-range fd must not reach FD_ISSET: it would read out
+            // of bounds of the caller's fixed fd_set.
+            if !crate::core::fds::fdset_index_valid(fd) {
+                return false;
+            }
             let set = if writable { wf } else { rf };
             unsafe { libc::FD_ISSET(fd, set as *const libc::fd_set as *mut libc::fd_set) }
         });
@@ -480,10 +485,22 @@ pub unsafe extern "C" fn ares_fds(channel: *const ChannelData, read_fds: &mut li
     // The caller owns initialization (FD_ZERO); descriptors already set in the
     // caller's sets must remain set (ares_fds.3).
     let Ok(fds) = channeldata.all_poll_fds() else { return 0 };
+    let mut max: i32 = 0;
     for (fd, wants_write) in &fds {
+        // FD_SET indexes the fixed FD_SETSIZE-bit fd_set without bounds
+        // checks: a descriptor at or above FD_SETSIZE (raised RLIMIT_NOFILE,
+        // a custom socket table) would write out of bounds of the caller's
+        // set. Skip it — select() cannot watch it anyway; ares_process_fds
+        // has no such limit.
+        if !crate::core::fds::fdset_index_valid(*fd) {
+            continue;
+        }
+        max = max.max(fd.saturating_add(1));
         unsafe { if *wants_write { libc::FD_SET(*fd, write_fds) } else { libc::FD_SET(*fd, read_fds) } };
     }
-    nfds(&fds)
+    // nfds covers only the descriptors actually set (an out-of-range fd would
+    // make select() itself reject the whole set).
+    max
 }
 
 #[no_mangle]
