@@ -136,7 +136,7 @@ impl FromStr for SysConfig {
                 "domain" => conf.domain = Some(crate::mem::string_from(arg1)?),
                 "search" => {
                     for token in &rest {
-                        conf.search.push(crate::mem::string_from(*token)?)?;
+                        conf.search.push(crate::mem::string_from(token)?)?;
                     }
                 }
                 "lookup" | "hostresorder" => {

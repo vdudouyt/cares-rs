@@ -562,7 +562,7 @@ fn record_cache_key(rec: &dns_record::ares_dns_record_t) -> Option<CacheKey> {
     let name = name.to_str().ok()?;
     let flags = rec.flags();
     CacheKey::new(
-        &name,
+        name,
         qtype,
         qclass,
         rec.opcode(),

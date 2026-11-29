@@ -225,7 +225,7 @@ impl ChannelData {
     }
 
     pub(crate) fn all_poll_fds(&self) -> Result<Vec<(i32, bool)>, crate::mem::NoMemory> {
-        crate::mem::collect_vec(self.rt.interests()?.into_iter()).map_err(|_| crate::mem::NoMemory)
+        crate::mem::collect_vec(self.rt.interests()?).map_err(|_| crate::mem::NoMemory)
     }
 
     /// Called as the event thread starts: turn on the reactor's change log (the

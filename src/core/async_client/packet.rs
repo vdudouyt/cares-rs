@@ -94,7 +94,7 @@ pub(super) fn payload_from_template(template: &ares_dns_record_t, name: &str, id
     let mut rec = parse_record(&wire, 0)?;
     rec.query_set_name(0, name)?;
     rec.set_id(id);
-    Ok(write_record(&rec)?.into())
+    write_record(&rec)
 }
 
 /// The pure body of ares_create_query/ares_mkquery: escaped-name analysis, RFC

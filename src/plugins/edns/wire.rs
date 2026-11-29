@@ -143,8 +143,10 @@ pub(crate) fn append_opt(buf: &mut ByteBuf, udp_size: u16) -> bool {
     let Some(arcount) = header_u16(buf, 10) else { return false };
     let Some(new_arcount) = arcount.checked_add(1) else { return false };
     buf[10..12].copy_from_slice(&new_arcount.to_be_bytes());
-    if buf.push(0).is_err()
-        || buf.extend_from_slice(&OPT_TYPE.to_be_bytes()).is_err()
+    if buf.push(0).is_err() {
+        return false;
+    }
+    if buf.extend_from_slice(&OPT_TYPE.to_be_bytes()).is_err()
         || buf.extend_from_slice(&udp_size.to_be_bytes()).is_err()
         || buf.extend_from_slice(&0u32.to_be_bytes()).is_err()
         || buf.extend_from_slice(&0u16.to_be_bytes()).is_err()

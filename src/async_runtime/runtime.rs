@@ -40,7 +40,7 @@ impl std::error::Error for SpawnError {}
 /// use cares::async_runtime::Runtime;
 /// use std::time::{Duration, Instant};
 ///
-/// let runtime = Runtime::new();
+/// let runtime = Runtime::new().unwrap();
 /// let timer = runtime.timer_at(Instant::now() + Duration::from_secs(1));
 /// runtime.spawn(timer, |_| {}).unwrap();
 /// assert_eq!(runtime.timeout(Instant::now()), Some(Duration::ZERO));

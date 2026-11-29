@@ -107,7 +107,7 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
                 loop {
                     match reader.next_label()? {
                         Some(_) => {}
-                        None => return Some(pos.checked_add(2)?),
+                        None => return pos.checked_add(2),
                     }
                 }
             }

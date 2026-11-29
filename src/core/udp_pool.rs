@@ -287,9 +287,7 @@ impl UdpPool {
         server: ServerId,
         conn: &Conn,
     ) -> Option<Conn> {
-        let Some(list) = self.conns.get_mut(&server) else {
-            return None;
-        };
+        let list = self.conns.get_mut(&server)?;
         let idx = list.iter().position(|c| Rc::ptr_eq(c, conn))?;
         let removed = list.swap_remove(idx).ok()?;
         if list.is_empty() {
