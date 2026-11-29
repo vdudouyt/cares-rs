@@ -405,7 +405,10 @@ pub struct NaptrReply<'a> {
     pub flags: &'a str,
     pub service: &'a str,
     pub regexp: &'a str,
-    pub replacement: &'a str,
+    /// RFC 2915: the replacement is a possibly-compressed `<domain-name>`
+    /// (upstream ares_parse_naptr_reply expands it against the message), not
+    /// a character-string.
+    pub replacement: DnsLabel<'a>,
 }
 
 fn parse_prefixed_str<'a>(buf: &mut SliceBuf<'a>) -> Option<&'a str> {
@@ -420,7 +423,9 @@ impl<'a> Parser<'a> for NaptrReply<'a> {
         let flags = parse_prefixed_str(buf)?;
         let service = parse_prefixed_str(buf)?;
         let regexp = parse_prefixed_str(buf)?;
-        let replacement = parse_prefixed_str(buf)?;
+        // The replacement is a domain name, resolved later against the whole
+        // message (a compression pointer is relative to its start).
+        let replacement = DnsLabel::parse(buf)?;
 
         Some(NaptrReply {
             order,
@@ -720,5 +725,30 @@ mod tests {
         let mut cur = SliceBuf::new(&buf);
         let expected = TxtReply { length: 4, txt: TxtData::Borrowed("abcd") };
         assert_eq!(TxtReply::parse(&mut cur), Some(expected));
+    }
+
+    /// RFC 2915: the NAPTR replacement is a domain name — multi-label values
+    /// parse as labels, and a compression pointer is preserved for expansion
+    /// against the message.
+    #[test]
+    fn naptr_replacement_parses_as_a_domain_name() {
+        // order 100, pref 10, flags "S", service "SIP+D2U", empty regexp,
+        // then the replacement as a wire-format name.
+        let data: &[u8] = b"\x00\x64\x00\x0a\x01S\x07SIP+D2U\x00\x07replace\x07example\x03com\x00";
+        let mut cur = SliceBuf::new(data);
+        let naptr = NaptrReply::parse(&mut cur).unwrap();
+        assert_eq!(naptr.replacement.name.len(), 3);
+        assert_eq!(naptr.replacement.offset, None);
+
+        // A compressed replacement keeps the pointer, resolved later against
+        // the full message by `try_cstring`.
+        let data: &[u8] = b"\x00\x64\x00\x0a\x01S\x07SIP+D2U\x00\xc0\x0c";
+        let mut cur = SliceBuf::new(data);
+        let naptr = NaptrReply::parse(&mut cur).unwrap();
+        assert_eq!(naptr.replacement.offset, Some(0x0c));
+        // Offset 12 of the message holds "example.com".
+        let message = b"\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00";
+        let cstring = naptr.replacement.try_cstring(message).unwrap();
+        assert_eq!(cstring.as_bytes(), b"example.com");
     }
 }

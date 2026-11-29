@@ -327,12 +327,12 @@ impl DataType for super::ares_addr_node {
 #[repr(C)]
 pub struct AresNaptrReply {
     next: *mut AresNaptrReply,
-    flags: *mut u8,
-    service: *mut u8,
-    regexp: *mut u8,
-    replacement: *mut c_char,
-    order: u16,
-    preference: u16,
+    pub flags: *mut u8,
+    pub service: *mut u8,
+    pub regexp: *mut u8,
+    pub replacement: *mut c_char,
+    pub order: u16,
+    pub preference: u16,
 }
 
 impl Drop for AresNaptrReply {
@@ -359,12 +359,15 @@ impl Drop for AresUriReply {
 }
 
 impl IntoAresData<AresNaptrReply> for NaptrReply<'_> {
-    fn into_ares_data(self, _buf: &[u8]) -> Result<AresNaptrReply, c_int> {
+    fn into_ares_data(self, buf: &[u8]) -> Result<AresNaptrReply, c_int> {
         // Build all CStrings before `into_raw` so a failure does not leak the earlier ones.
         let flags = CString::new(self.flags).map_err(|e| e.code())?;
         let service = CString::new(self.service).map_err(|e| e.code())?;
         let regexp = CString::new(self.regexp).map_err(|e| e.code())?;
-        let replacement = CString::new(self.replacement).map_err(|e| e.code())?;
+        // RFC 2915: the replacement is a possibly-compressed domain name, so
+        // it expands against the whole message (upstream ares_expand_name),
+        // not against the RRDATA slice.
+        let replacement = self.replacement.try_cstring(buf)?;
 
         Ok(AresNaptrReply {
             next: std::ptr::null_mut(),
