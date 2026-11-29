@@ -37,8 +37,9 @@ pub fn expand_name_at(
 
 /// Expand a length-prefixed character-string; a body with an embedded NUL is
 /// rejected because a strlen-based C consumer would silently truncate it.
+/// `start` past the end is `None` (EBADSTR at the boundary), not a panic.
 pub fn expand_string_at(full_buf: &[u8], start: usize) -> Option<(&[u8], usize)> {
-    let remaining = &full_buf[start..];
+    let remaining = full_buf.get(start..)?;
     if remaining.is_empty() {
         return None;
     }
@@ -323,6 +324,18 @@ mod tests {
         let buf = a_reply(2);
         let err = ParsedResponse::from_buf(&buf).unwrap_err();
         assert_eq!(err.code(), ARES_EFORMERR);
+    }
+
+    #[test]
+    fn expand_string_at_rejects_out_of_range_start_without_panicking() {
+        // A start past the end must be None (the FFI shim maps it to
+        // ARES_EBADSTR), never an out-of-bounds slice panic that would abort
+        // the host process from an extern "C" frame.
+        let buf = b"\x03abc".as_slice();
+        assert_eq!(expand_string_at(buf, 0), Some((&b"abc"[..], 4)));
+        assert_eq!(expand_string_at(buf, 4), None, "start == len has no length byte");
+        assert_eq!(expand_string_at(buf, 5), None, "start > len must be rejected");
+        assert_eq!(expand_string_at(buf, usize::MAX), None);
     }
 
     fn push_name(buf: &mut Vec<u8>, name: &str) {

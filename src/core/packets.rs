@@ -226,6 +226,14 @@ impl RRParser<'_> for CString {
     fn parse_rr(answer: &DnsAnswer<'_>) -> Option<CString> {
         let mut buf = SliceBuf::new(answer.data);
         let name = DnsLabel::parse(&mut buf)?;
+        // A compression pointer is relative to the start of the DNS message,
+        // which this impl cannot see (only the RRDATA slice is available).
+        // Refuse compressed names rather than resolve them against the wrong
+        // base; callers that need pointer support use the `DnsLabel` parsers,
+        // which expand against the full message later.
+        if name.offset.is_some() {
+            return None;
+        }
         name.build_cstring(answer.data).ok()
     }
 }
@@ -725,6 +733,33 @@ mod tests {
         let mut cur = SliceBuf::new(&buf);
         let expected = TxtReply { length: 4, txt: TxtData::Borrowed("abcd") };
         assert_eq!(TxtReply::parse(&mut cur), Some(expected));
+    }
+
+    /// The blanket `RRParser for CString` cannot see the message a
+    /// compression pointer is relative to, so it must refuse names that use
+    /// one instead of resolving them against the RRDATA slice (wrong base).
+    #[test]
+    fn cstring_parser_refuses_compressed_names() {
+        let data: &[u8] = b"\x03foo\xc0\x0c";
+        let answer = DnsAnswer {
+            name: DnsLabel::new(&[], Some(0x0c)),
+            record_type: 12,
+            class: 1,
+            ttl: 0,
+            data,
+        };
+        assert!(<CString as RRParser>::parse_rr(&answer).is_none());
+
+        // Uncompressed names still resolve.
+        let answer = DnsAnswer {
+            name: DnsLabel::new(&[], Some(0x0c)),
+            record_type: 12,
+            class: 1,
+            ttl: 0,
+            data: b"\x03foo\x03bar\x00",
+        };
+        let parsed = <CString as RRParser>::parse_rr(&answer).unwrap();
+        assert_eq!(parsed.as_bytes(), b"foo.bar");
     }
 
     /// RFC 2915: the NAPTR replacement is a domain name — multi-label values

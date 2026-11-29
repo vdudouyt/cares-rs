@@ -9,6 +9,8 @@ use crate::core::hostfile::HostLookup;
 use crate::core::packets::AddrRecord;
 use crate::core::response::ParsedRRs;
 use crate::core::sortlist::{apply_sortlist_ips, SortlistEntry};
+use crate::core::AresError;
+use crate::ffi::error::ARES_ENODATA;
 
 /// A fully decided hostent: family, address filter, and NUL-safe aliases.
 pub(crate) struct Hostent {
@@ -36,7 +38,10 @@ impl Hostent {
     /// A hosts-file/IP-literal result: family from the first address; aliases
     /// with an embedded NUL are dropped and such a canonical name becomes empty.
     pub fn from_lookup(lookup: HostLookup) -> Result<Self, crate::core::AresError> {
-        let (addrtype, length) = match lookup.addrs[0] {
+        // No caller may turn an empty address list into a hostent (panics are
+        // aborts across the C boundary); report ENODATA instead.
+        let first = lookup.addrs.first().copied().ok_or(AresError::from(ARES_ENODATA))?;
+        let (addrtype, length) = match first {
             IpAddr::V4(_) => (libc::AF_INET, 4),
             IpAddr::V6(_) => (libc::AF_INET6, 16),
         };
@@ -140,6 +145,23 @@ mod tests {
     use super::*;
     use crate::core::sortlist::SortlistEntry;
     use std::net::Ipv4Addr;
+
+    /// No caller may hand `from_lookup` an empty address list; if one does
+    /// anyway, the answer is ENODATA, never an index panic (panics are
+    /// aborts across the C boundary).
+    #[test]
+    fn from_lookup_with_no_addresses_reports_enodata() {
+        let lookup = HostLookup {
+            canonical: crate::mem::string_from("example.test").unwrap(),
+            aliases: crate::mem::empty_vec(),
+            addrs: crate::mem::empty_vec(),
+        };
+        let err = match Hostent::from_lookup(lookup) {
+            Err(e) => e,
+            Ok(_) => panic!("an empty address list must not produce a hostent"),
+        };
+        assert_eq!(err.code(), ARES_ENODATA);
+    }
 
     #[test]
     fn channel_sortlist_applies_to_hosts_derived_hostent() {
