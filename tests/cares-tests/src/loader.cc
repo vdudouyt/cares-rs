@@ -44,6 +44,7 @@ IMPL_SHIM(int, ares_parse_uri_reply, (const unsigned char *abuf, int alen, struc
 
 // Lifecycle (use non-const channel to match our Rust exports)
 IMPL_SHIM(int, ares_library_init, (int flags), (flags))
+IMPL_SHIM(int, ares_library_init_mem, (int flags, void *(*amalloc)(size_t), void (*afree)(void *), void *(*arealloc)(void *, size_t)), (flags, amalloc, afree, arealloc))
 IMPL_SHIM(void, ares_library_cleanup, (void), ())
 IMPL_SHIM(int, ares_init, (ares_channel_t **channel), (channel))
 IMPL_SHIM(int, ares_init_options, (ares_channel_t **channel, const struct ares_options *options, int optmask), (channel, options, optmask))
