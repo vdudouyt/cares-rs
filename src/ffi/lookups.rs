@@ -195,12 +195,13 @@ fn query_dnsrec_record(
     // (tests/reentrant_callback.rs, tests/query_dnsrec_oom_reentry.rs).
     // Match-scrutinee temporaries live through the arms, so the borrows are
     // computed in their own statements first.
+    let rd = channeldata.state.borrow().recursion_desired();
     let cache_key = match CacheKey::new(
         name,
         dnstype as u16,
         dnsclass as u16,
         0,
-        channeldata.state.borrow().recursion_desired(),
+        rd,
         false,
     ) {
         Ok(key) => key,
@@ -210,7 +211,9 @@ fn query_dnsrec_record(
             return status;
         }
     };
-    let cached = match channeldata.state.borrow().shared.cache.borrow_mut().get(&cache_key, Instant::now()) {
+    let cache_result =
+        channeldata.state.borrow().shared.cache.borrow_mut().get(&cache_key, Instant::now());
+    let cached = match cache_result {
         Ok(cached) => cached,
         Err(e) => {
             let status = e.code();
