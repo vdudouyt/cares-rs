@@ -27,7 +27,11 @@ pub fn expand_name_at(
     let mut sbuf = SliceBuf::new(local_buf);
     let label = DnsLabel::parse(&mut sbuf).ok_or(AresError::from(ARES_EBADNAME))?;
     let consumed = sbuf.pos;
-    let name_str = label.build_string(full_buf)?;
+    // The legacy expand_name API reports every malformed name as EBADNAME;
+    // build_string uses EBADRESP for the modern DNS-record path's bad suffix.
+    let name_str = label.build_string(full_buf).map_err(|e| {
+        if e.code() == ARES_EBADRESP { AresError::from(ARES_EBADNAME) } else { e }
+    })?;
     Ok((CString::new(name_str.as_bytes())?, consumed))
 }
 
