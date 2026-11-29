@@ -24,42 +24,27 @@ pub(crate) type Free = unsafe extern "C" fn(*mut c_void);
 pub(crate) type Realloc = unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void;
 
 pub(crate) fn allocator() -> fc::Alloc {
-    *crate::CARES_ALLOCATOR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    // SAFETY: c-ares requires init/cleanup to happen before/after all other
+    // threads. Initialization is therefore ordered before every read, and the
+    // static is not mutated while allocations are in flight.
+    unsafe { crate::CARES_ALLOCATOR }
 }
 
 fn alloc() -> fc::Alloc { allocator() }
 
 pub(crate) fn init(malloc: Option<Malloc>, free: Option<Free>, realloc: Option<Realloc>) {
-    let mut state = crate::CARES_ALLOCATOR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: see `CARES_ALLOCATOR`; c-ares documents this as not thread-safe
+    // and requires it before any other thread starts.
+    let state = unsafe { crate::CARES_ALLOCATOR };
     let m = malloc.unwrap_or_else(|| state.malloc_fn());
     let r = realloc.unwrap_or_else(|| state.realloc_fn());
     let f = free.unwrap_or_else(|| state.free_fn());
-    *state = fc::Alloc::new(m, r, f);
-    drop(state);
-    let mut inits = crate::CARES_ALLOCATOR_INITS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *inits = inits.saturating_add(1);
+    unsafe { crate::CARES_ALLOCATOR = fc::Alloc::new(m, r, f) };
 }
 
 pub(crate) fn cleanup() {
-    let mut inits = crate::CARES_ALLOCATOR_INITS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *inits == 0 {
-        return;
-    }
-    *inits -= 1;
-    if *inits == 0 {
-        drop(inits);
-        *crate::CARES_ALLOCATOR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = fc::Alloc::SYSTEM;
-    }
+    // SAFETY: see `CARES_ALLOCATOR`; cleanup runs after all c-ares work stops.
+    unsafe { crate::CARES_ALLOCATOR = fc::Alloc::SYSTEM };
 }
 
 pub(crate) fn malloc(size: usize) -> *mut c_void {

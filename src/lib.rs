@@ -15,13 +15,17 @@
     )
 )]
 
-use std::sync::Mutex;
 use fallible_collections2::Alloc;
 
 /// Process-wide allocator for every byte the library owns. `ares_library_init_mem`
 /// replaces it; `ares_library_cleanup` restores [`Alloc::SYSTEM`].
-pub static CARES_ALLOCATOR: Mutex<Alloc> = Mutex::new(Alloc::SYSTEM);
-pub(crate) static CARES_ALLOCATOR_INITS: Mutex<usize> = Mutex::new(0);
+///
+/// c-ares documents `ares_library_init_mem` as not thread-safe and requires it
+/// to run before any other thread starts. `ares_library_cleanup` must run after
+/// all c-ares work has stopped. Mutating this static is therefore only sound
+/// under that contract.
+pub static mut CARES_ALLOCATOR: Alloc = Alloc::SYSTEM;
+
 /// A small, single-threaded async runtime driven by the application's event
 /// loop. See `ASYNC_RUNTIME.md` for the model and `examples/tcp_hello.rs` for
 /// a full socket client.
