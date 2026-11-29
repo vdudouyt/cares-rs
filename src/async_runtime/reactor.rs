@@ -240,6 +240,12 @@ pub(super) struct Reactor {
     tracking: Cell<bool>,
     dirty: RefCell<crate::mem::Vec<usize>>,
     removed: RefCell<crate::mem::Vec<(i32, u64)>>,
+    /// Set when a change-log push failed under OOM: a dropped entry would
+    /// silently desync a persistent poller, so the next
+    /// [`Reactor::take_interest_changes`] reports failure and the event
+    /// thread stops cleanly (queries still time out; `ares_process*` callers
+    /// keep working).
+    change_log_overflow: Cell<bool>,
     /// Reused waker batch for process turns. Fixed capacity: a turn never
     /// allocates, and more wakers are handled in additional batches.
     wake: RefCell<crate::mem::Vec<Waker>>,
@@ -262,6 +268,7 @@ impl Reactor {
             tracking: Cell::new(false),
             dirty: RefCell::new(crate::mem::Vec::new_in(crate::mem::allocator())),
             removed: RefCell::new(crate::mem::Vec::new_in(crate::mem::allocator())),
+            change_log_overflow: Cell::new(false),
             wake: RefCell::new(Vec::with_capacity_in(WAKE_BATCH, crate::mem::allocator())?),
             scratch: Cell::new(Vec::new_in(crate::mem::allocator())),
         })
@@ -287,18 +294,29 @@ impl Reactor {
     }
 
     pub(crate) fn insert_io(&self, fd: i32) -> Result<Source, crate::mem::NoMemory> {
-        let mut sources = self.sources.borrow_mut();
         let generation = self.next_generation.get().wrapping_add(1);
         self.next_generation.set(generation);
-        let key = sources.vacant_key();
+        let key = {
+            let mut sources = self.sources.borrow_mut();
+            let key = sources.vacant_key();
+            if self.tracking.get() {
+                self.dirty.borrow_mut().reserve(1)?;
+                self.removed.borrow_mut().reserve(1)?;
+            }
+            sources.insert(SourceState { id: Source { fd, key, generation }, dirty: Cell::new(false), state: RefCell::default() })?;
+            key
+        };
         let source = Source { fd, key, generation };
-        if self.tracking.get() {
-            self.dirty.borrow_mut().reserve(1)?;
-            self.removed.borrow_mut().reserve(1)?;
-        }
-        sources.insert(SourceState { id: source, dirty: Cell::new(false), state: RefCell::default() })?;
         let mut by_fd = self.by_fd.borrow_mut();
-        let keys = by_fd.entry(fd)?.or_insert_with(crate::mem::empty_vec);
+        let Ok(keys) = by_fd.entry(fd) else {
+            drop(by_fd);
+            // Without the fd-index entry the slab slot would be unreachable
+            // (no `Source` handle was returned to remove it); roll it back so
+            // the slot, its scans and its change-log reservation do not leak.
+            self.sources.borrow_mut().remove(key);
+            return Err(crate::mem::NoMemory);
+        };
+        let keys = keys.or_insert_with(crate::mem::empty_vec);
         if keys.push(key).is_err() {
             drop(by_fd);
             self.sources.borrow_mut().remove(key);
@@ -336,9 +354,14 @@ impl Reactor {
                 }
             }
         }
-        if removed.is_some() && self.tracking.get() {
-            let pushed = self.removed.borrow_mut().push((source.fd, source.generation));
-            debug_assert!(pushed.is_ok(), "change-log capacity is reserved on insert");
+        if removed.is_some()
+            && self.tracking.get()
+            && self.removed.borrow_mut().push((source.fd, source.generation)).is_err()
+        {
+            // Capacity is reserved on insert, so this is OOM only; record it
+            // rather than drop the removal silently (see
+            // `change_log_overflow`).
+            self.change_log_overflow.set(true);
         }
         // Waker drops (and any socket they keep alive) run with no borrow live.
         drop(removed);
@@ -347,9 +370,14 @@ impl Reactor {
     /// Record that `source`'s interest may have changed (a direction gained its
     /// first waiter or lost its last one).
     fn interest_changed(&self, source: &SourceState) {
-        if self.tracking.get() && !source.dirty.replace(true) {
-            let pushed = self.dirty.borrow_mut().push(source.id.key);
-            debug_assert!(pushed.is_ok(), "change-log capacity is reserved on insert");
+        if self.tracking.get()
+            && !source.dirty.replace(true)
+            && self.dirty.borrow_mut().push(source.id.key).is_err()
+        {
+            // Capacity is reserved on insert, so this is OOM only; record it
+            // rather than drop the update silently (see
+            // `change_log_overflow`).
+            self.change_log_overflow.set(true);
         }
     }
 
@@ -370,6 +398,13 @@ impl Reactor {
     /// their interest *now* (an off-then-on blip inside one turn reads as
     /// unchanged), plus the sources dropped since. O(changes), not O(sources).
     pub fn take_interest_changes(&self) -> Result<InterestChanges, crate::mem::NoMemory> {
+        if self.change_log_overflow.replace(false) {
+            // An entry was dropped under OOM: the change log is no longer a
+            // faithful mirror of the reactor state. Report failure so the
+            // consumer (the event thread) stops instead of acting on a
+            // diverged interest set.
+            return Err(crate::mem::NoMemory);
+        }
         let removed = {
             let mut removed = self.removed.borrow_mut();
             let drained = removed.drain(..).map_err(|_| crate::mem::NoMemory)?;
@@ -914,6 +949,27 @@ mod tests {
         r.remove_io(&first);
         let second = r.insert_io(4).unwrap();
         assert_ne!(first.generation, second.generation);
+    }
+
+    /// A dropped change-log entry (OOM during `interest_changed`/`remove_io`)
+    /// must surface as a `take_interest_changes` failure so the event thread
+    /// stops cleanly instead of acting on a diverged interest set; the flag is
+    /// consumed by the failed take.
+    #[test]
+    fn change_log_overflow_fails_take_interest_changes() {
+        let r = Reactor::new().unwrap();
+        r.enable_change_tracking().unwrap();
+        let src = r.insert_io(9).unwrap();
+        let mut waiter = Box::pin(Ready::new(r.clone(), src, READ));
+        let (_, waker) = counter();
+        assert!(poll(&mut waiter, &waker).is_pending());
+        assert!(r.take_interest_changes().is_ok());
+
+        // Simulate the push failure the release build must handle explicitly.
+        r.change_log_overflow.set(true);
+        assert!(r.take_interest_changes().is_err());
+        // The flag is consumed: subsequent takes succeed again.
+        assert!(r.take_interest_changes().is_ok());
     }
 
     #[test]
