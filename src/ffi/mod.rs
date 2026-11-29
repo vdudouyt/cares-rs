@@ -252,5 +252,6 @@ pub type AresServerStateCallback = unsafe extern "C" fn(server_string: *const c_
 
 #[no_mangle]
 pub extern "C" fn ares_library_initialized() -> c_int {
-    ARES_SUCCESS
+    // ARES_TRUE while at least one ares_library_init is outstanding.
+    crate::mem::initialized().into()
 }

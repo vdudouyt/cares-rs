@@ -9,6 +9,7 @@
 //! allocation failures propagate to the C boundary as `ARES_ENOMEM`.
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fallible_collections2 as fc;
 
@@ -18,6 +19,14 @@ mod waker;
 pub(crate) use containers::{hash_map, hash_set, HashMap, HashSet};
 pub(crate) use task::Task;
 pub(crate) use waker::ReadyFlag;
+
+/// Outstanding `ares_library_init` calls (upstream's init refcount): the
+/// allocator reverts to the system callbacks only when the *final*
+/// `ares_library_cleanup` runs, so nested init/cleanup pairs cannot strand
+/// allocations made with the caller's callbacks. The count is atomic so
+/// `ares_library_initialized` can read it, but init/cleanup themselves remain
+/// non-thread-safe (upstream contract).
+static INIT_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) type Malloc = unsafe extern "C" fn(usize) -> *mut c_void;
 pub(crate) type Free = unsafe extern "C" fn(*mut c_void);
@@ -33,18 +42,40 @@ pub(crate) fn allocator() -> fc::Alloc {
 fn alloc() -> fc::Alloc { allocator() }
 
 pub(crate) fn init(malloc: Option<Malloc>, free: Option<Free>, realloc: Option<Realloc>) {
+    let prev = INIT_DEPTH.fetch_add(1, Ordering::AcqRel);
+    if prev == usize::MAX {
+        // Counter overflow (Arc semantics): not OOM, and cannot result from
+        // paired calls. Abort rather than alias the depth.
+        std::process::abort();
+    }
     // SAFETY: see `CARES_ALLOCATOR`; c-ares documents this as not thread-safe
     // and requires it before any other thread starts.
     let state = unsafe { crate::CARES_ALLOCATOR };
     let m = malloc.unwrap_or_else(|| state.malloc_fn());
     let r = realloc.unwrap_or_else(|| state.realloc_fn());
     let f = free.unwrap_or_else(|| state.free_fn());
+    // SAFETY: as above.
     unsafe { crate::CARES_ALLOCATOR = fc::Alloc::new(m, r, f) };
 }
 
 pub(crate) fn cleanup() {
-    // SAFETY: see `CARES_ALLOCATOR`; cleanup runs after all c-ares work stops.
-    unsafe { crate::CARES_ALLOCATOR = fc::Alloc::SYSTEM };
+    if INIT_DEPTH.load(Ordering::Acquire) == 0 {
+        // An unpaired cleanup must not touch the allocator (the library is
+        // not initialized); it also guards the counter against underflow.
+        return;
+    }
+    let prev = INIT_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        // The final cleanup: all c-ares work has stopped, so the system
+        // callbacks are restored.
+        // SAFETY: see `CARES_ALLOCATOR`.
+        unsafe { crate::CARES_ALLOCATOR = fc::Alloc::SYSTEM };
+    }
+}
+
+/// Whether at least one `ares_library_init` is outstanding.
+pub(crate) fn initialized() -> bool {
+    INIT_DEPTH.load(Ordering::Acquire) > 0
 }
 
 pub(crate) fn malloc(size: usize) -> *mut c_void {
