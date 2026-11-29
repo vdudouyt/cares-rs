@@ -77,7 +77,12 @@ impl<E: 'static> Executor<E> {
         let slot = Some(Slot { task: Some(task), cancel: None, cancel_selected: false, gen: inner.next_gen, flag });
         match inner.slots.get_mut(id) {
             Some(s) => *s = slot,
-            None => { debug_assert!(inner.slots.push(slot).is_ok(), "capacity was reserved"); } // Reserved above.
+            None => {
+                // `debug_assert!` must not contain the push itself: it is
+                // compiled out in release, which would silently drop the task.
+                let pushed = inner.slots.push(slot);
+                debug_assert!(pushed.is_ok(), "capacity was reserved");
+            } // Reserved above.
         }
         Ok(id)
     }

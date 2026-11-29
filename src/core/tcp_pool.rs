@@ -185,7 +185,8 @@ impl TcpPool {
         let mut out = Vec::with_capacity_in(gone.len(), crate::mem::allocator())?;
         for id in gone {
             if let Some(conn) = self.conns.remove(&id) {
-                debug_assert!(out.push(conn).is_ok(), "capacity reserved for every evicted conn");
+                let pushed = out.push(conn);
+                debug_assert!(pushed.is_ok(), "capacity reserved for every evicted conn");
             }
         }
         Ok(out)

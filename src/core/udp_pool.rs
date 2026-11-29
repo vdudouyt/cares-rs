@@ -258,7 +258,8 @@ impl UdpPool {
         let mut out = Vec::with_capacity_in(total, crate::mem::allocator())?;
         for id in gone {
             if let Some(mut list) = self.conns.remove(&id) {
-                debug_assert!(out.append(&mut list).is_ok(), "capacity reserved for every evicted conn");
+                let appended = out.append(&mut list);
+                debug_assert!(appended.is_ok(), "capacity reserved for every evicted conn");
             }
         }
         Ok(out)
@@ -346,9 +347,11 @@ impl UdpPool {
             };
             drop(conn_state);
             if retire {
-                debug_assert!(retired.push(conn).is_ok(), "capacity reserved for every conn");
+                let pushed = retired.push(conn);
+                debug_assert!(pushed.is_ok(), "capacity reserved for every conn");
             } else {
-                debug_assert!(kept.push(conn).is_ok(), "capacity reserved for every conn");
+                let pushed = kept.push(conn);
+                debug_assert!(pushed.is_ok(), "capacity reserved for every conn");
             }
         }
         *list = kept;
