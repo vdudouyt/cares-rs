@@ -49,7 +49,9 @@ fn nested_init_cleanup_keeps_custom_callbacks_until_the_final_cleanup() {
 
     // A nested init: the library must stay initialized (upstream refcount).
     assert_eq!(ares_library_init(0), ARES_SUCCESS);
-    assert_eq!(ares_library_initialized(), 1);
+    // Upstream reports a status code, not a boolean, and only tracks the state
+    // on Windows; everywhere else this is always ARES_SUCCESS.
+    assert_eq!(ares_library_initialized(), ARES_SUCCESS);
 
     // Channel storage is allocated through the caller's callbacks.
     let mut channel: Channel = ptr::null_mut();
@@ -61,15 +63,20 @@ fn nested_init_cleanup_keeps_custom_callbacks_until_the_final_cleanup() {
     // through them (before the fix the reset to the system allocator made
     // this counter drift — the cross-allocator free).
     ares_library_cleanup();
-    assert_eq!(ares_library_initialized(), 1, "one init is still outstanding");
+    assert_eq!(ares_library_initialized(), ARES_SUCCESS);
     unsafe { ares_destroy(channel) };
     assert_eq!(LIVE.load(Ordering::SeqCst), 0, "frees after a nested cleanup must stay on the custom callbacks");
 
-    // The final cleanup reverts to the system callbacks.
+    // The final cleanup reverts to the system callbacks: storage allocated
+    // afterwards no longer reaches the counting callbacks.
     ares_library_cleanup();
-    assert_eq!(ares_library_initialized(), 0);
+    assert_eq!(ares_library_initialized(), ARES_SUCCESS);
+    let mut channel: Channel = ptr::null_mut();
+    assert_eq!(unsafe { ares_init(&mut channel) }, ARES_SUCCESS);
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0, "final cleanup must restore the system callbacks");
+    unsafe { ares_destroy(channel) };
 
     // An unpaired extra cleanup is a no-op (also: no refcount underflow).
     ares_library_cleanup();
-    assert_eq!(ares_library_initialized(), 0);
+    assert_eq!(ares_library_initialized(), ARES_SUCCESS);
 }

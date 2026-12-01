@@ -252,6 +252,9 @@ pub type AresServerStateCallback = unsafe extern "C" fn(server_string: *const c_
 
 #[no_mangle]
 pub extern "C" fn ares_library_initialized() -> c_int {
-    // ARES_TRUE while at least one ares_library_init is outstanding.
-    crate::mem::initialized().into()
+    // Upstream only tracks the init state on Windows; everywhere else library
+    // initialization is a no-op and this always returns ARES_SUCCESS. The init
+    // depth is still tracked internally so the final cleanup restores the
+    // system allocator (see mem::init/cleanup).
+    ARES_SUCCESS
 }

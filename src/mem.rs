@@ -23,9 +23,9 @@ pub(crate) use waker::ReadyFlag;
 /// Outstanding `ares_library_init` calls (upstream's init refcount): the
 /// allocator reverts to the system callbacks only when the *final*
 /// `ares_library_cleanup` runs, so nested init/cleanup pairs cannot strand
-/// allocations made with the caller's callbacks. The count is atomic so
-/// `ares_library_initialized` can read it, but init/cleanup themselves remain
-/// non-thread-safe (upstream contract).
+/// allocations made with the caller's callbacks. Init/cleanup themselves remain
+/// non-thread-safe (upstream contract), but the depth is atomic so cleanup can
+/// inspect and decrement it without a lock.
 static INIT_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) type Malloc = unsafe extern "C" fn(usize) -> *mut c_void;
@@ -71,11 +71,6 @@ pub(crate) fn cleanup() {
         // SAFETY: see `CARES_ALLOCATOR`.
         unsafe { crate::CARES_ALLOCATOR = fc::Alloc::SYSTEM };
     }
-}
-
-/// Whether at least one `ares_library_init` is outstanding.
-pub(crate) fn initialized() -> bool {
-    INIT_DEPTH.load(Ordering::Acquire) > 0
 }
 
 pub(crate) fn malloc(size: usize) -> *mut c_void {
