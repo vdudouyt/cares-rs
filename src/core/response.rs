@@ -105,16 +105,14 @@ pub(crate) struct ParsedRRs<T> {
 
 impl<'a> ParsedResponse<'a> {
     /// Legacy parsers validate the echoed name and CNAME chain even when their
-    /// output type does not use those names. Do so without materializing them.
+    /// output type does not use those names. Expand them through the same
+    /// fallible string path the C ownership boundary uses, so an allocation
+    /// failure while validating is reported as ARES_ENOMEM.
     pub(crate) fn validate_names(&self, packet: &[u8]) -> Result<(), i32> {
-        struct Sink;
-        impl std::fmt::Write for Sink {
-            fn write_str(&mut self, _: &str) -> std::fmt::Result { Ok(()) }
-        }
         for answer in self.answers.iter().filter(|a| a.class == 1 && a.record_type == RECORD_TYPE_CNAME) {
             let target = DnsLabel::parse(&mut SliceBuf::new(answer.data)).ok_or(ARES_EBADRESP)?;
-            target.write_to(packet, &mut Sink).map_err(|_| ARES_EBADRESP)?;
-            answer.name.write_to(packet, &mut Sink).map_err(|_| ARES_EBADRESP)?;
+            target.build_string(packet).map_err(|e| e.code())?;
+            answer.name.build_string(packet).map_err(|e| e.code())?;
         }
         Ok(())
     }
