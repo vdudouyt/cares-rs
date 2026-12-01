@@ -1,4 +1,7 @@
-![build-and-test](https://github.com/vdudouyt/cares-rs/actions/workflows/cargo-test.yaml/badge.svg) ![build-and-test](https://github.com/vdudouyt/cares-rs/actions/workflows/benchmarks.yaml/badge.svg)
+![build-and-test](https://github.com/vdudouyt/cares-rs/actions/workflows/cargo-test.yaml/badge.svg) ![build-and-test](https://github.com/vdudouyt/cares-rs/actions/workflows/benchmarks.yaml/badge.svg) ![build-and-test](https://github.com/vdudouyt/cares-rs/actions/workflows/cares-tests.yaml/badge.svg) ![build-and-test](https://github.com/vdudouyt/cares-rs/actions/workflows/miri.yml/badge.svg) ![build-and-test](https://github.com/vdudouyt/cares-rs/actions/workflows/asan.yml/badge.svg)
+
+# cares-rs
+A Rust rewrite of the famous [c-ares](https://c-ares.org/) library, supported by [Selectel](https://selectel.ru/)
 
 ## Synopsis
 
