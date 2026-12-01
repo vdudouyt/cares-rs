@@ -6,7 +6,7 @@ rust-version = "1.101"
 
 [dependencies]
 arrayvec = "0.7"
-fallible-collections2 = { path = "../fallible-collections2" }
+fallible-collections2 = "0.1.0"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await", "async-await-macro"] }
 libc = "0.2.175"
 rand = "0.8.0"
