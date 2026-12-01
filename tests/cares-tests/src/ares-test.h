@@ -84,7 +84,9 @@ class LibraryTest : public ::testing::Test {
 public:
   LibraryTest()
   {
-    EXPECT_EQ(ARES_SUCCESS, ares_library_init(ARES_LIB_INIT_ALL));
+    EXPECT_EQ(ARES_SUCCESS, ares_library_init_mem(
+                              ARES_LIB_INIT_ALL, &LibraryTest::amalloc,
+                              &LibraryTest::afree, &LibraryTest::arealloc));
   }
 
   ~LibraryTest()
@@ -93,16 +95,25 @@ public:
     ClearFails();
   }
 
-  // Alloc failure injection stubs (not functional for cares-rs, but needed for API compat)
+  // Set the n-th malloc call (of any size) from the library to fail.
   static void  SetAllocFail(int nth);
+  // Set the next malloc call for the given size to fail.
   static void  SetAllocSizeFail(size_t size);
+  // Whether a failure armed by SetAllocSizeFail(size) is still pending.
+  static bool  AllocSizeFailPending(size_t size);
+  // Remove any pending alloc failures.
   static void  ClearFails();
+
+  static void *amalloc(size_t size);
+  static void *arealloc(void *ptr, size_t size);
+  static void  afree(void *ptr);
 
   static void SetFailSend(void);
   static ares_ssize_t ares_sendv_fail(ares_socket_t socket, const struct iovec *vec, int len,
                                       void *user_data);
 
 private:
+  static bool                  ShouldAllocFail(size_t size);
   static unsigned long long    fails_;
   static std::map<size_t, int> size_fails_;
   static std::mutex            lock_;

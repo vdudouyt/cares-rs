@@ -2,9 +2,9 @@
 //! tag; a server gets a new conn once the per-socket query cap is spent.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::mem::{ByteBuf, HashMap, Vec};
 use std::io;
-use std::rc::Rc;
+use crate::mem::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -21,12 +21,12 @@ type Checkout = (Option<Conn>, Vec<Conn>);
 /// One tag's inbox slot: the routed reply plus the waiting task's waker, so a
 /// sibling drain can wake a future with no fd readiness of its own.
 struct InboxSlot {
-    reply: Option<Vec<u8>>,
+    reply: Option<ByteBuf>,
     waker: Option<Waker>,
 }
 
 impl InboxSlot {
-    fn deliver(&mut self, frame: Vec<u8>) {
+    fn deliver(&mut self, frame: crate::mem::ByteBuf) {
         self.reply = Some(frame);
         self.wake();
     }
@@ -57,10 +57,10 @@ pub(crate) struct UdpConn {
 impl UdpConn {
     /// A fresh shared connection over `sock`, already created and connected by
     /// the caller outside any pool borrow so socket callbacks fire with no cell held.
-    pub(crate) fn new(sock: Rc<AsyncSocket>, event_driven: bool) -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(UdpConn {
+    pub(crate) fn new(sock: Rc<AsyncSocket>, event_driven: bool) -> Result<Rc<RefCell<Self>>, crate::mem::NoMemory> {
+        crate::mem::rc(RefCell::new(UdpConn {
             sock,
-            inbox: HashMap::new(),
+            inbox: crate::mem::hash_map(),
             total_queries: 0,
             dead: false,
             dead_since: None,
@@ -71,9 +71,10 @@ impl UdpConn {
     /// Open an inbox slot for a query's id and count it against
     /// `udp_max_queries`. Ids are unique channel-wide (`core::qid`), so the
     /// slot is never already taken.
-    pub(crate) fn register_query(&mut self, qid: u16) {
-        self.inbox.insert(qid, InboxSlot { reply: None, waker: None });
+    pub(crate) fn register_query(&mut self, qid: u16) -> Result<(), crate::mem::NoMemory> {
+        self.inbox.insert(qid, InboxSlot { reply: None, waker: None })?;
         self.total_queries += 1;
+        Ok(())
     }
 
     /// Remember the task waiting on `tag`, to be woken when a sibling routes its reply.
@@ -101,7 +102,7 @@ impl UdpConn {
 
     /// Take a reply a **sibling** already routed into `tag`'s slot (it consumed
     /// the fd's readiness, so this must not read the socket).
-    pub(crate) fn take(&mut self, tag: u16) -> Option<Vec<u8>> {
+    pub(crate) fn take(&mut self, tag: u16) -> Option<ByteBuf> {
         self.inbox.get_mut(&tag).and_then(|slot| slot.reply.take())
     }
 
@@ -111,7 +112,7 @@ impl UdpConn {
     /// Takes the cell rather than `&mut self`: the socket is read with `conn`
     /// unborrowed, since a custom `arecvfrom` may re-enter the channel (and touch
     /// this conn, e.g. a new query joining it or a cancel releasing its slots).
-    pub(crate) fn poll_read(conn: &RefCell<Self>, tag: u16) -> Poll<io::Result<Vec<u8>>> {
+    pub(crate) fn poll_read(conn: &RefCell<Self>, tag: u16) -> Poll<io::Result<crate::mem::ByteBuf>> {
         let sock = {
             let this = conn.borrow();
             if this.dead {
@@ -141,7 +142,7 @@ impl UdpConn {
     }
 
     /// Route one datagram by tag into `inbox` (unknown tags dropped).
-    fn route(&mut self, frame: Vec<u8>) {
+    fn route(&mut self, frame: crate::mem::ByteBuf) {
         if let Some(tag) = dns_tag(&frame) {
             if let Some(slot) = self.inbox.get_mut(&tag) {
                 slot.deliver(frame);
@@ -201,13 +202,15 @@ impl UdpConn {
 
 /// Read the datagrams waiting on `sock` until `WouldBlock`; `false` if the
 /// socket died (frames read before the error are still returned).
-fn read_datagrams(sock: &AsyncSocket) -> (Vec<Vec<u8>>, bool) {
+fn read_datagrams(sock: &AsyncSocket) -> (Vec<ByteBuf>, bool) {
     let drain = sock.get_ref().drain_safe();
-    let mut frames = Vec::new();
+    let mut frames = Vec::new_in(crate::mem::allocator());
     loop {
         match sock.read_datagram() {
             Ok(Some(frame)) => {
-                frames.push(frame);
+                if frames.push(frame).is_err() {
+                    return (frames, false);
+                }
                 // A caller-supplied socket may be blocking: one datagram per
                 // readiness cycle is safe; the next cycle drains the rest.
                 if !drain {
@@ -228,29 +231,46 @@ pub(crate) struct UdpPool {
 
 impl UdpPool {
     pub fn new() -> Self {
-        UdpPool { conns: HashMap::new() }
+        UdpPool { conns: crate::mem::hash_map() }
     }
 
     /// Return every pooled conn for dropping after the pool borrow ends (a socket
     /// close callback fires on the last drop).
-    pub fn clear(&mut self) -> Vec<Conn> {
-        let mut retired = Vec::new();
-        for (_, mut list) in self.conns.drain() {
-            retired.append(&mut list);
-        }
-        retired
+    /// Take the whole pool without allocating an output vector. The caller
+    /// drops the returned map after releasing the pool borrow, so socket-close
+    /// callbacks run with no cell held.
+    pub(crate) fn take_all(&mut self) -> HashMap<ServerId, Vec<Conn>> {
+        std::mem::replace(&mut self.conns, crate::mem::hash_map())
     }
 
     /// Return the conns of servers no longer in `keep` (a server-list change),
     /// for dropping after the pool borrow ends.
     #[must_use = "drop the evicted conns after releasing the pool borrow"]
-    pub fn retain_servers(&mut self, keep: &[ServerId]) -> Vec<Conn> {
-        let gone: Vec<ServerId> = self.conns.keys().filter(|id| !keep.contains(id)).copied().collect();
-        gone.into_iter().filter_map(|id| self.conns.remove(&id)).flatten().collect()
+    pub fn retain_servers(&mut self, keep: &[ServerId]) -> Result<Vec<Conn>, crate::mem::NoMemory> {
+        let gone: Vec<ServerId> = crate::mem::collect_vec(
+            self.conns.keys().filter(|id| !keep.contains(id)).copied(),
+        )?;
+        let total = gone
+            .iter()
+            .filter_map(|id| self.conns.get(id))
+            .map(Vec::len)
+            .sum();
+        let mut out = Vec::with_capacity_in(total, crate::mem::allocator())?;
+        for id in gone {
+            if let Some(mut list) = self.conns.remove(&id) {
+                let appended = out.append(&mut list);
+                debug_assert!(appended.is_ok(), "capacity reserved for every evicted conn");
+            }
+        }
+        Ok(out)
     }
 
-    pub fn insert(&mut self, server: ServerId, conn: Conn) {
-        self.conns.entry(server).or_default().push(conn);
+    pub fn insert(&mut self, server: ServerId, conn: Conn) -> Result<(), crate::mem::NoMemory> {
+        self.conns.reserve(1)?;
+        let list = self.conns.entry(server)?.or_insert_with(crate::mem::empty_vec);
+        list.reserve(1)?;
+        list.push(conn)?;
+        Ok(())
     }
 
     /// Any pooled conn for `server` hit a hard socket error, so a sibling's
@@ -266,23 +286,14 @@ impl UdpPool {
         &mut self,
         server: ServerId,
         conn: &Conn,
-    ) -> Vec<Conn> {
-        let Some(list) = self.conns.get_mut(&server) else {
-            return Vec::new();
-        };
-        let mut removed = Vec::new();
-        list.retain(|c| {
-            if Rc::ptr_eq(c, conn) {
-                removed.push(c.clone());
-                false
-            } else {
-                true
-            }
-        });
+    ) -> Option<Conn> {
+        let list = self.conns.get_mut(&server)?;
+        let idx = list.iter().position(|c| Rc::ptr_eq(c, conn))?;
+        let removed = list.swap_remove(idx).ok()?;
         if list.is_empty() {
             self.conns.remove(&server);
         }
-        removed
+        Some(removed)
     }
 
     /// Retire a conn when its query cap is spent (regardless of open waiters,
@@ -294,7 +305,7 @@ impl UdpPool {
         conn: &Conn,
         stayopen: bool,
         max_queries: usize,
-    ) -> Vec<Conn> {
+    ) -> Option<Conn> {
         let (exhausted, idle, dead, dead_grace) = {
             let c = conn.borrow();
             (c.exhausted(max_queries), c.is_empty(), c.is_dead(), c.dead_in_grace())
@@ -303,7 +314,7 @@ impl UdpPool {
             || (dead && idle && !dead_grace)
             || (!dead && !stayopen && idle);
         if !retire {
-            return Vec::new();
+            return None;
         }
         self.remove(server, conn)
     }
@@ -316,13 +327,14 @@ impl UdpPool {
         server: ServerId,
         max_queries: usize,
         stayopen: bool,
-    ) -> Checkout {
-        let mut retired = Vec::new();
+    ) -> Result<Checkout, crate::mem::NoMemory> {
         let Some(list) = self.conns.get_mut(&server) else {
-            return (None, retired);
+            return Ok((None, crate::mem::empty_vec()));
         };
-        let mut kept = Vec::with_capacity(list.len());
-        for conn in list.drain(..) {
+        let capacity = list.len();
+        let mut retired = Vec::with_capacity_in(capacity, crate::mem::allocator())?;
+        let mut kept = Vec::with_capacity_in(capacity, crate::mem::allocator())?;
+        for conn in std::mem::replace(list, crate::mem::empty_vec()) {
             let conn_state = conn.borrow();
             let retire = if conn_state.exhausted(max_queries) {
                 true
@@ -333,9 +345,11 @@ impl UdpPool {
             };
             drop(conn_state);
             if retire {
-                retired.push(conn);
+                let pushed = retired.push(conn);
+                debug_assert!(pushed.is_ok(), "capacity reserved for every conn");
             } else {
-                kept.push(conn);
+                let pushed = kept.push(conn);
+                debug_assert!(pushed.is_ok(), "capacity reserved for every conn");
             }
         }
         *list = kept;
@@ -343,7 +357,7 @@ impl UdpPool {
         if list.is_empty() {
             self.conns.remove(&server);
         }
-        (picked, retired)
+        Ok((picked, retired))
     }
 }
 
@@ -364,7 +378,7 @@ mod tests {
     use std::net::SocketAddr;
 
     fn sock(s: impl Socket + 'static) -> Rc<AsyncSocket> {
-        Runtime::new().register_socket(Rc::new(s))
+        Runtime::new().unwrap().register_socket(crate::mem::rc_socket(s).unwrap()).unwrap()
     }
 
     /// A waker that records whether it fired.
@@ -424,14 +438,14 @@ mod tests {
     fn register_counts_queries_and_release_frees_only_its_slot() {
         let mut uc = UdpConn {
             sock: sock(DummySock),
-            inbox: HashMap::new(),
+            inbox: crate::mem::hash_map(),
             total_queries: 0,
             dead: false,
             dead_since: None,
             event_driven: false,
         };
-        uc.register_query(7);
-        uc.register_query(9);
+        uc.register_query(7).unwrap();
+        uc.register_query(9).unwrap();
         assert!(uc.has_waiter(7) && uc.has_waiter(9));
         assert_eq!(uc.total_queries(), 2);
 
@@ -443,23 +457,23 @@ mod tests {
     #[test]
     fn pool_respects_total_queries_not_just_waiters() {
         let mut pool = UdpPool::new();
-        let conn = UdpConn::new(sock(DummySock), false);
-        pool.insert(ServerId::test(0), conn.clone());
+        let conn = UdpConn::new(sock(DummySock), false).unwrap();
+        pool.insert(ServerId::test(0), conn.clone()).unwrap();
 
-        let (picked, retired) = pool.pick_or_none(ServerId::test(0), 2, true);
+        let (picked, retired) = pool.pick_or_none(ServerId::test(0), 2, true).unwrap();
         assert!(picked.is_some() && retired.is_empty());
-        conn.borrow_mut().register_query(1);
+        conn.borrow_mut().register_query(1).unwrap();
         conn.borrow_mut().release(1);
         assert_eq!(conn.borrow().total_queries(), 1);
 
-        let (picked, retired) = pool.pick_or_none(ServerId::test(0), 2, true);
+        let (picked, retired) = pool.pick_or_none(ServerId::test(0), 2, true).unwrap();
         assert!(picked.is_some() && retired.is_empty());
-        conn.borrow_mut().register_query(2);
+        conn.borrow_mut().register_query(2).unwrap();
         conn.borrow_mut().release(2);
         assert_eq!(conn.borrow().total_queries(), 2);
 
         // Exhausted even with STAYOPEN: pruned; caller must create a new conn.
-        let (picked, retired) = pool.pick_or_none(ServerId::test(0), 2, true);
+        let (picked, retired) = pool.pick_or_none(ServerId::test(0), 2, true).unwrap();
         assert!(picked.is_none());
         assert_eq!(retired.len(), 1);
     }
@@ -467,13 +481,13 @@ mod tests {
     #[test]
     fn release_retires_exhausted_conn_even_when_stayopen() {
         let mut pool = UdpPool::new();
-        let conn = UdpConn::new(sock(DummySock), false);
-        pool.insert(ServerId::test(0), conn.clone());
-        conn.borrow_mut().register_query(3);
+        let conn = UdpConn::new(sock(DummySock), false).unwrap();
+        pool.insert(ServerId::test(0), conn.clone()).unwrap();
+        conn.borrow_mut().register_query(3).unwrap();
         conn.borrow_mut().release(3);
 
         let retired = pool.release_if_done(ServerId::test(0), &conn, true, 1);
-        assert_eq!(retired.len(), 1);
+        assert!(retired.is_some());
     }
 
     /// A sibling that drains the socket must wake the target task even when
@@ -481,13 +495,13 @@ mod tests {
     #[test]
     fn sibling_routing_wakes_target() {
         let uc = UdpConn::new(
-            sock(QueueSock { queued: RefCell::new(VecDeque::from(vec![vec![0x12, 0x34, 0xAA]])) }),
+            sock(QueueSock { queued: RefCell::new(VecDeque::from(vec![crate::mem::Vec::from(crate::mem::vec_from_array([0x12, 0x34, 0xAA]).unwrap())])) }),
             false,
-        );
+        ).unwrap();
         let b = std::sync::Arc::new(Flag(Default::default()));
 
-        uc.borrow_mut().register_query(0x1111);
-        uc.borrow_mut().register_query(0x1234);
+        uc.borrow_mut().register_query(0x1111).unwrap();
+        uc.borrow_mut().register_query(0x1234).unwrap();
         uc.borrow_mut().register(0x1234, &Waker::from(b.clone()));
         assert!(!b.fired());
 

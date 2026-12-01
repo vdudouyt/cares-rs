@@ -40,26 +40,31 @@ impl AsyncClient {
         if query.payload.len() > u16::MAX as usize {
             return (Err(ARES_EBADQUERY), 0);
         }
-        let q = self.create_query_state(query);
+        let q = match self.create_query_state(query) {
+            Ok(q) => q,
+            Err(e) => return (Err(e.code()), 0),
+        };
         self.maybe_spawn_probe(&q);
         self.run_reserved_query_impl(q, cancelled).await
     }
 
     fn maybe_spawn_probe(&self, q: &QueryState) {
         let chance = q.opts.failover_chance;
-        if chance == 0 || !rand::thread_rng().r#gen::<u16>().is_multiple_of(chance) {
+        if chance == 0 || !self.shared.next_u16().is_multiple_of(chance) {
             return;
         }
         let Some(server) = self.shared.health.borrow().pick_probe(q.opts.failover_delay, q.server) else { return };
-        let Ok(query) = self.reserve(BytesMut::from(&q.payload[..])) else { return };
+        let Ok(payload) = Vec::from_slice_in(&q.payload, crate::mem::allocator()) else { return };
+        let Ok(query) = self.reserve(payload) else { return };
         self.shared.health.borrow_mut().set_probing(server, true);
+        let Ok(client) = self.copy() else { return };
         let probe = Probe { query: Some(query), server, shared: self.shared.clone() };
-        let _ = self.rt.spawn(self.copy().probe(probe), |_| {});
+        let _ = self.rt.spawn(client.probe(probe), |_| {});
     }
 
     async fn probe(self, mut probe: Probe) {
         let Some(query) = probe.query.take() else { return };
-        let mut q = self.create_query_state(query);
+        let Ok(mut q) = self.create_query_state(query) else { return };
         q.server = probe.server;
         q.no_retry = true;
         let _ = self.run_reserved_query_impl(q, &Cell::new(false)).await;
@@ -185,15 +190,15 @@ impl AsyncClient {
 
     /// Per-query state before the first attempt: starting transport, first
     /// server, and the packet as the plugins' `on_start` hooks leave it.
-    fn create_query_state(&self, query: ReservedQuery) -> QueryState {
+    fn create_query_state(&self, query: ReservedQuery) -> Result<QueryState, AresError> {
         let use_tcp = self.config.options.use_vc;
         let server = self.shared.health.borrow().pick_next();
-        let mut payload = query.payload.to_vec();
+        let mut payload = Vec::from_slice_in(&query.payload, crate::mem::allocator())?;
         let cx = Ctx { client: self, server, use_tcp, rejections: 0 };
         for plugin in &self.plugins {
             plugin.on_start(&cx, &mut payload);
         }
-        QueryState {
+        Ok(QueryState {
             opts: self.opts(),
             qid: query.lease,
             payload,
@@ -202,7 +207,7 @@ impl AsyncClient {
             try_count: 0,
             rejections: 0,
             no_retry: false,
-        }
+        })
     }
 
     /// Offer an accepted or rejected reply to the plugins; the first to claim
@@ -234,23 +239,31 @@ impl AsyncClient {
 
         let tries = if q.no_retry { 1 } else { q.opts.attempts };
         let (mut conn, server) =
-            self.connect_with_failover(q.qid.id(), q.server, q.use_tcp, tries).ok_or(ARES_ECONNREFUSED)?;
+            self.connect_with_failover(q.qid.id(), q.server, q.use_tcp, tries)?;
 
         // The plugins rewrite this send's copy of the packet.
         let cx = Ctx { client: self, server, use_tcp: q.use_tcp, rejections: q.rejections };
-        let mut wire = q.payload.clone();
+        let mut wire = q.payload.clone_in(crate::mem::allocator()).map_err(|_| ARES_ENOMEM)?;
         for plugin in &self.plugins {
             plugin.on_send(&cx, &mut wire)?;
         }
         let deadline = Instant::now()
-            + calc_query_timeout(q.opts.timeout, q.try_count, self.servers.len(), q.opts.maxtimeout);
+            + calc_query_timeout(
+                q.opts.timeout,
+                q.try_count,
+                self.servers.len(),
+                q.opts.maxtimeout,
+                self.shared.next_u16(),
+            );
         let sent = if q.use_tcp {
-            conn.send(&frame_tcp(&wire), deadline).await
+            let framed = frame_tcp(&wire).map_err(|e| e.code())?;
+            conn.send(&framed, deadline).await
         } else {
             conn.send(&wire, deadline).await
         };
-        if sent.is_err() {
+        if let Err(e) = sent {
             self.discard_conn(server, q.use_tcp, &conn);
+            if e.kind() == io::ErrorKind::OutOfMemory { return Err(ARES_ENOMEM); }
             return Ok((server, Response::SendFailed));
         }
 
@@ -259,14 +272,11 @@ impl AsyncClient {
             match recv_reply(&mut conn, timer).await {
                 Ok(buf) => {
                     // Not this query's response (wrong id or question), or a
-                    // plugin drops it as stray or spoofed: keep listening.
-                    // DNS 0x20 makes the question-name comparison case-sensitive
-                    // on UDP, as its spoofing defence. A malformed question
-                    // section is not a mismatch: deliver it so response parsing
-                    // reports EBADRESP instead of the query silently timing out.
-                    let dns0x20 = self.flags & ARES_FLAG_DNS0x20 != 0 && !q.use_tcp;
+                    // plugin drops it as stray/spoofed: keep listening. A
+                    // malformed question is not a mismatch; response parsing
+                    // then reports EBADRESP rather than timing out.
                     if !qid_matches(&buf, &q.payload, false)
-                        || same_questions(&buf, &wire, dns0x20) == Some(false)
+                        || same_questions(&buf, &wire, false) == Some(false)
                     {
                         continue;
                     }
@@ -282,6 +292,7 @@ impl AsyncClient {
                         ReceiveVerdict::Accept => return Ok((server, Response::Answer(buf))),
                     }
                 }
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(ARES_ENOMEM),
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                     if q.use_tcp {
                         return Ok((server, Response::TimedOut));
@@ -324,7 +335,7 @@ impl AsyncClient {
 /// How one `request()` ended.
 enum Response {
     /// This query's answer, accepted by every plugin.
-    Answer(Vec<u8>),
+    Answer(crate::mem::ByteBuf),
     /// A genuine reply a plugin rejected: re-send.
     Rejected,
     /// The send itself failed.
@@ -345,7 +356,7 @@ struct QueryState {
     /// The channel-unique transaction id, reserved for the query's whole life.
     qid: QidLease,
     /// The query as sent; plugins may rewrite it (on_start / on_reply).
-    payload: Vec<u8>,
+    payload: crate::mem::ByteBuf,
     /// Starts at ARES_FLAG_USEVC; a TC reply or a plugin upgrades.
     use_tcp: bool,
     server: ServerId,
@@ -375,7 +386,7 @@ impl Drop for Probe {
 /// Timeout-biased receive, with a last non-blocking read when the timer and
 /// socket readiness land in the same reactor turn: a pending ICMP error must
 /// not report as a timeout.
-async fn recv_reply(conn: &mut Conn, timer: crate::async_runtime::Timer) -> io::Result<Vec<u8>> {
+async fn recv_reply(conn: &mut Conn, timer: crate::async_runtime::Timer) -> io::Result<crate::mem::ByteBuf> {
     match conn.recv(timer).await {
         Err(e) if e.kind() == io::ErrorKind::TimedOut => match conn.try_recv() {
             Poll::Ready(result) => result,
@@ -418,7 +429,7 @@ impl AsyncClient {
     /// over to the healthiest other server when a socket cannot be created, for
     /// up to `tries` servers. Returns the conn and the server it reached, or
     /// `None` once the budget is spent. Shared conns open an inbox slot for `qid`.
-    fn connect_with_failover(&self, qid: u16, preferred: ServerId, use_tcp: bool, tries: u32) -> Option<(Conn, ServerId)> {
+    fn connect_with_failover(&self, qid: u16, preferred: ServerId, use_tcp: bool, tries: u32) -> Result<(Conn, ServerId), c_int> {
         let stayopen = self.flags & ARES_FLAG_STAYOPEN != 0;
         let event_driven = self.optmask & ARES_OPT_EVENT_THREAD != 0;
         let mut s = preferred;
@@ -433,58 +444,60 @@ impl AsyncClient {
                 // Checkout-then-release: no pool guard is live while the C socket
                 // callbacks fire during creation, nor while `Conn::shared` borrows.
                 let pooled = self.shared.tcp_pool.borrow().get(s);
-                let checked_out = pooled.or_else(|| {
-                    let sock = self.rt.create_custom_socket(SocketKind::Tcp, s.bind_addr(), self.factory.clone()).ok()?;
+                let checked_out = pooled.map(Ok).unwrap_or_else(|| -> io::Result<_> {
+                    let sock = self.rt.create_custom_socket(SocketKind::Tcp, s.bind_addr(), self.factory.clone())?;
                     // `connect` runs the create callback and is optimistic for
                     // EINPROGRESS; a refusal fails this attempt, so the socket
                     // is dropped instead of pooled and the loop moves on.
-                    sock.get_ref().connect(s.tcp_addr()).ok()?;
-                    let c = TcpConn::new(sock);
+                    sock.get_ref().connect(s.tcp_addr())?;
+                    let c = TcpConn::new(sock)?;
                     if current {
-                        let replaced = self.shared.tcp_pool.borrow_mut().insert(s, c.clone());
+                        let replaced = self.shared.tcp_pool.borrow_mut().insert(s, c.clone())?;
                         drop(replaced); // after the borrow: closing may fire C callbacks
                     }
-                    Some(c)
+                    Ok(c)
                 });
-                checked_out.map(|c| Conn::shared(c, qid))
+                checked_out.and_then(|c| Conn::shared(c, qid).map_err(Into::into))
             } else {
                 // Checkout an existing shared datagram conn (pruning idle ones when
                 // not staying open), or create one if `udp_max_queries` is hit.
                 // Creation runs with the pool unborrowed so C callbacks fire cleanly.
                 let (pooled, retired) = {
                     let mut pool = self.shared.udp_pool.borrow_mut();
-                    pool.pick_or_none(s, self.udp_max_queries, stayopen)
+                    pool.pick_or_none(s, self.udp_max_queries, stayopen)?
                 };
                 drop(retired);
-                let checked_out = pooled.or_else(|| {
-                    let sk = self.rt.create_custom_socket(SocketKind::Udp, s.bind_addr(), self.factory.clone()).ok()?;
+                let checked_out = pooled.map(Ok).unwrap_or_else(|| -> io::Result<_> {
+                    let sk = self.rt.create_custom_socket(SocketKind::Udp, s.bind_addr(), self.factory.clone())?;
                     // A create-callback refusal drops this socket (never
                     // pooled) and the failover loop retries with a fresh one.
-                    sk.get_ref().connect(s.udp_addr()).ok()?;
-                    let c = UdpConn::new(sk, event_driven);
+                    sk.get_ref().connect(s.udp_addr())?;
+                    let c = UdpConn::new(sk, event_driven)?;
                     if current {
-                        self.shared.udp_pool.borrow_mut().insert(s, c.clone());
+                        self.shared.udp_pool.borrow_mut().insert(s, c.clone())?;
                     }
-                    Some(c)
+                    Ok(c)
                 });
-                checked_out.map(|c| {
-                    let conn = Conn::shared_udp(c, qid);
-                    if current {
+                checked_out.and_then(|c| -> io::Result<Conn> {
+                    let conn = Conn::shared_udp(c, qid)?;
+                    Ok(if current {
                         conn.with_udp_lease(self.shared.clone(), s, stayopen, self.udp_max_queries)
                     } else {
                         conn
-                    }
+                    })
                 })
             };
-            if let Some(conn) = conn {
-                return Some((conn, s));
+            match conn {
+                Ok(conn) => return Ok((conn, s)),
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(ARES_ENOMEM),
+                Err(_) => {},
             }
             if self.shared.health.borrow().len() > 1 {
                 self.shared.health.borrow_mut().record_failure(s);
                 s = self.shared.health.borrow().pick_next();
             }
         }
-        None
+        Err(ARES_ECONNREFUSED)
     }
 }
 
@@ -508,6 +521,7 @@ fn calc_query_timeout(
     try_count: u32,
     nservers: usize,
     maxtimeout: Option<Duration>,
+    jitter: u16,
 ) -> Duration {
     let mut timeout = base;
     let rounds = (try_count as usize)
@@ -522,8 +536,7 @@ fn calc_query_timeout(
             }
         }
         // Jitter: r / u16::MAX * 0.5 subtracted (upstream float arithmetic).
-        let r = rand::thread_rng().r#gen::<u16>();
-        let delta_multiplier = (r as f64 / u16::MAX as f64) * 0.5;
+        let delta_multiplier = (jitter as f64 / u16::MAX as f64) * 0.5;
         timeout = timeout.mul_f64(1.0 - delta_multiplier);
     }
     if timeout < base {
@@ -535,6 +548,7 @@ fn calc_query_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mem::vec;
     use std::net::SocketAddr;
 
     fn qid_of(payload: &[u8]) -> u16 {
@@ -560,10 +574,10 @@ mod tests {
     struct TestFactory;
     impl SocketFactory for TestFactory {
         fn create_udp(&self, _bind: SocketAddr) -> io::Result<Rc<dyn crate::async_runtime::socket::Socket>> {
-            Ok(Rc::new(TestSock))
+            Ok(crate::mem::rc_socket(TestSock)?)
         }
         fn create_tcp(&self, _bind: SocketAddr) -> io::Result<Rc<dyn crate::async_runtime::socket::Socket>> {
-            Ok(Rc::new(TestSock))
+            Ok(crate::mem::rc_socket(TestSock)?)
         }
     }
 
@@ -575,9 +589,9 @@ mod tests {
             nameservers: vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), None)],
             ..SysConfig::default()
         };
-        let client = AsyncClient::build(config, Rc::new(TestFactory), 53, 53, Runtime::default());
+        let client = AsyncClient::build(config, crate::mem::rc_factory(TestFactory).unwrap(), 53, 53, Runtime::try_new().unwrap()).unwrap();
 
-        let payload = || BytesMut::from(&[0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]);
+        let payload = || ByteBuf::from(crate::mem::vec_from_array([0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap());
         let first = client.reserve(payload()).expect("first reserve");
         let second = client.reserve(payload()).expect("second reserve");
         assert_ne!(first.qid(), second.qid());
@@ -601,15 +615,15 @@ mod tests {
     fn query_timeout_doubles_per_round_and_caps() {
         let base = Duration::from_millis(100);
         // First attempt: exactly the base timeout.
-        assert_eq!(calc_query_timeout(base, 0, 2, None), base);
+        assert_eq!(calc_query_timeout(base, 0, 2, None, 0), base);
         // After one full round: 2x, jittered into [1x, 2x].
-        let t = calc_query_timeout(base, 2, 2, None);
+        let t = calc_query_timeout(base, 2, 2, None, u16::MAX / 2);
         assert!(t >= Duration::from_millis(100) && t <= Duration::from_millis(200));
         // Two rounds: 4x, capped at 250ms, jittered into [125, 250].
-        let t = calc_query_timeout(base, 4, 2, Some(Duration::from_millis(250)));
+        let t = calc_query_timeout(base, 4, 2, Some(Duration::from_millis(250)), u16::MAX / 2);
         assert!(t >= Duration::from_millis(125) && t <= Duration::from_millis(250));
         // A cap below the base never reduces the base timeout.
-        let t = calc_query_timeout(base, 0, 1, Some(Duration::from_millis(10)));
+        let t = calc_query_timeout(base, 0, 1, Some(Duration::from_millis(10)), 0);
         assert_eq!(t, base);
     }
 }

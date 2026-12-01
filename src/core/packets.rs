@@ -1,18 +1,18 @@
-use std::borrow::Cow;
 use arrayvec::ArrayVec;
 use std::net::IpAddr;
-#[cfg(test)]
-use bytes::BufMut;
+use std::ops::Deref;
 
-use crate::core::dns_record::push_escaped_label;
+use crate::mem::{CString, String};
+#[cfg(test)]
+use crate::mem::BufMut;
 
 /// DNS label segments per name ("www.example.com" = 3). IPv6 reverse DNS
 /// (ip6.arpa) needs up to 34.
 const MAX_LABEL_PARTS: usize = 40;
 
-/// Wire labels are arbitrary bytes, not necessarily UTF-8.
 pub type LabelVec<'a> = ArrayVec<&'a [u8], MAX_LABEL_PARTS>;
 
+#[derive(Clone, Debug)]
 pub struct SliceBuf<'a> {
     data: &'a [u8],
     pub(crate) pos: usize,
@@ -84,6 +84,7 @@ impl DnsHeader {
     }
 
     #[cfg(test)]
+    #[allow(unused_must_use)]
     pub fn write<B: BufMut>(&self, b: &mut B) {
         b.put_u16(self.transaction_id);
         b.put_u16(self.flags);
@@ -117,6 +118,7 @@ impl<'a> DnsQuery<'a> {
         Some(DnsQuery { name: label.name, qtype, qclass })
     }
     #[cfg(test)]
+    #[allow(unused_must_use)]
     pub fn write<B: BufMut>(&self, b: &mut B) {
         for label in &self.name {
             b.put_u8(label.len() as u8);
@@ -174,77 +176,66 @@ impl<'a> DnsLabel<'a> {
 
         Some(DnsLabel { name, offset })
     }
-    pub fn build_string(&self, main_buf: &[u8]) -> Option<String> {
-        if self.offset.is_none() {
-            return Some(join_escaped_labels(self.name.iter()));
-        }
-        let mut result = String::new();
-        let mut idx = 0;
-        for &s in self.name.iter() {
-            if idx > 0 { result.push('.'); }
-            push_escaped_label(s, &mut result);
-            idx += 1;
-        }
-
-        // Follow the chain, rejecting offsets that loop.
-        let mut current_offset = self.offset;
-        let mut visited = std::collections::HashSet::new();
-        while let Some(off) = current_offset {
-            if !visited.insert(off) {
-                return None;
-            }
-            let mut pos = off as usize;
-            loop {
-                let &len = main_buf.get(pos)?;
-                pos += 1;
-                if len == 0 {
-                    current_offset = None;
-                    break;
-                }
-                if len & 0xc0 == 0xc0 {
-                    let &low = main_buf.get(pos)?;
-                    pos += 1;
-                    let _ = pos; // suppress unused
-                    current_offset = Some(((len as u16 & 0x3f) << 8) | low as u16);
-                    break;
-                }
-                if len & 0xc0 != 0 || len > 63 {
-                    return None;
-                }
-                let end = pos + len as usize;
-                let label_bytes = main_buf.get(pos..end)?;
-                if idx > 0 { result.push('.'); }
-                push_escaped_label(label_bytes, &mut result);
-                idx += 1;
-                pos = end;
-            }
-        }
-        Some(result)
+    pub(crate) fn build_string(
+        &self,
+        main_buf: &[u8],
+    ) -> Result<String, crate::core::AresError> {
+        let mut result = String::new_in(crate::mem::allocator());
+        self.write_to(main_buf, &mut result)?;
+        Ok(result)
     }
-    /// `build_string` as a C string; None when the name has an embedded NUL.
-    pub fn build_cstring(&self, main_buf: &[u8]) -> Option<std::ffi::CString> {
-        std::ffi::CString::new(self.build_string(main_buf)?).ok()
+
+    /// Render into caller-provided storage; traversing labels never allocates.
+    pub(crate) fn write_to(&self, packet: &[u8], out: &mut impl std::fmt::Write) -> Result<(), crate::core::AresError> {
+        use crate::ffi::error::{ARES_EBADRESP, ARES_ENOMEM};
+        let suffix = self.offset.map(|off| {
+            crate::core::wire_name::Name::parse(packet, &mut usize::from(off)).ok_or(ARES_EBADRESP)
+        }).transpose()?;
+        let labels = self.name.iter().copied().chain(suffix.into_iter().flat_map(|n| n.labels()));
+        for (i, label) in labels.enumerate() {
+            if i != 0 { out.write_char('.').map_err(|_| ARES_ENOMEM)?; }
+            for &b in label {
+                if !(0x20..=0x7e).contains(&b) {
+                    write!(out, "\\{b:03}").map_err(|_| ARES_ENOMEM)?;
+                } else {
+                    if matches!(b, b'"' | b'.' | b';' | b'\\' | b'(' | b')' | b'@' | b'$') {
+                        out.write_char('\\').map_err(|_| ARES_ENOMEM)?;
+                    }
+                    out.write_char(b as char).map_err(|_| ARES_ENOMEM)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_cstring(&self, packet: &[u8]) -> Result<crate::mem::CString, i32> {
+        let mut out = crate::mem::String::new_in(crate::mem::allocator());
+        self.write_to(packet, &mut out).map_err(|e| e.code())?;
+        crate::mem::CString::from_string(out.as_str()).map_err(|e| e.code())
+    }
+    /// `build_string` as a C string; an embedded NUL is `ARES_EBADRESP`.
+    pub(crate) fn build_cstring(
+        &self,
+        main_buf: &[u8],
+    ) -> Result<CString, crate::core::AresError> {
+        CString::new(self.build_string(main_buf)?.as_bytes())
     }
 }
 
-impl RRParser<'_> for std::ffi::CString {
-    fn parse_rr(answer: &DnsAnswer<'_>) -> Option<std::ffi::CString> {
+impl RRParser<'_> for CString {
+    fn parse_rr(answer: &DnsAnswer<'_>) -> Option<CString> {
         let mut buf = SliceBuf::new(answer.data);
         let name = DnsLabel::parse(&mut buf)?;
-        name.build_cstring(answer.data)
-    }
-}
-
-/// Join DNS labels with '.', escaping bytes as c-ares renders wire names.
-pub(crate) fn join_escaped_labels<'a, I: Iterator<Item = &'a &'a [u8]>>(labels: I) -> String {
-    let mut result = String::new();
-    for (i, label) in labels.enumerate() {
-        if i > 0 {
-            result.push('.');
+        // A compression pointer is relative to the start of the DNS message,
+        // which this impl cannot see (only the RRDATA slice is available).
+        // Refuse compressed names rather than resolve them against the wrong
+        // base; callers that need pointer support use the `DnsLabel` parsers,
+        // which expand against the full message later.
+        if name.offset.is_some() {
+            return None;
         }
-        push_escaped_label(label, &mut result);
+        name.build_cstring(answer.data).ok()
     }
-    result
 }
 
 #[derive(Debug, PartialEq)]
@@ -359,9 +350,26 @@ impl<'a> Parser<'a> for CaaReply<'a> {
     }
 }
 
+/// A TXT value: the common single segment borrows the packet, while joined
+/// segments own callback-backed storage.
 #[derive(Debug, PartialEq)]
+#[allow(dead_code)] // Constructed by the legacy TXT parser.
+pub enum TxtData<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+impl Deref for TxtData<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self { Self::Borrowed(text) => text, Self::Owned(text) => text }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+#[allow(dead_code)] // public parser type; the C TXT path consumes owned records.
 pub struct TxtReply<'a> {
-    pub txt: Cow<'a, str>,
+    pub txt: TxtData<'a>,
     pub length: usize,
 }
 
@@ -371,37 +379,25 @@ impl<'a> Parser<'a> for TxtReply<'a> {
         let first = parse_prefixed_str(buf)?;
         if buf.remaining() == 0 {
             let length = first.len();
-            return Some(TxtReply { txt: Cow::Borrowed(first), length });
+            return Some(TxtReply { txt: TxtData::Borrowed(first), length });
         }
-        let mut joined = String::from(first);
+        let mut joined = crate::mem::string_from(first).ok()?;
         while buf.remaining() > 0 {
-            joined.push_str(parse_prefixed_str(buf)?);
+            joined.push_str(parse_prefixed_str(buf)?).ok()?;
         }
         let length = joined.len();
-        Some(TxtReply { txt: Cow::Owned(joined), length })
+        Some(TxtReply { txt: TxtData::Owned(joined), length })
     }
 }
 
 #[derive(Debug, PartialEq)]
+#[allow(dead_code)] // Used by the C TXT reply builder.
 pub struct TxtReplyExt<'a> {
     pub txt: &'a str,
     pub length: usize,
     pub record_start: bool,
 }
 
-impl<'a> Parser<'a> for Vec<TxtReplyExt<'a>> {
-    fn parse(buf: &mut SliceBuf<'a>) -> Option<Vec<TxtReplyExt<'a>>> {
-        let mut record_start = true;
-        let mut ret: Vec<TxtReplyExt<'a>> = vec![];
-        while buf.remaining() > 0 {
-            let txt = parse_prefixed_str(buf)?;
-            let length = txt.len();
-            ret.push(TxtReplyExt { txt, length, record_start });
-            record_start = false;
-        }
-        Some(ret)
-    }
-}
 
 impl<'a, T: Parser<'a>> RRParser<'a> for T {
     fn parse_rr(answer: &DnsAnswer<'a>) -> Option<T> {
@@ -417,7 +413,10 @@ pub struct NaptrReply<'a> {
     pub flags: &'a str,
     pub service: &'a str,
     pub regexp: &'a str,
-    pub replacement: &'a str,
+    /// RFC 2915: the replacement is a possibly-compressed `<domain-name>`
+    /// (upstream ares_parse_naptr_reply expands it against the message), not
+    /// a character-string.
+    pub replacement: DnsLabel<'a>,
 }
 
 fn parse_prefixed_str<'a>(buf: &mut SliceBuf<'a>) -> Option<&'a str> {
@@ -432,7 +431,9 @@ impl<'a> Parser<'a> for NaptrReply<'a> {
         let flags = parse_prefixed_str(buf)?;
         let service = parse_prefixed_str(buf)?;
         let regexp = parse_prefixed_str(buf)?;
-        let replacement = parse_prefixed_str(buf)?;
+        // The replacement is a domain name, resolved later against the whole
+        // message (a compression pointer is relative to its start).
+        let replacement = DnsLabel::parse(buf)?;
 
         Some(NaptrReply {
             order,
@@ -561,6 +562,7 @@ pub fn buf_to_ip(buf: &[u8]) -> Result<IpAddr, &'static str> {
 }
 
 #[cfg(test)]
+#[allow(unused_must_use)]
 mod tests {
     use super::*;
     #[test]
@@ -588,7 +590,7 @@ mod tests {
             nscount: 0,
             arcount: 0
         };
-        let mut vec: Vec<u8> = vec![];
+        let mut vec = crate::mem::Vec::new_in(crate::mem::allocator());
         header.write(&mut vec);
         let expected = b"\x8a\x70\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00";
         assert_eq!(vec, expected);
@@ -667,7 +669,7 @@ mod tests {
     #[test]
     fn test_write_dns_query() {
         let question = DnsQuery::new("google.com", 1, 1);
-        let mut vec: Vec<u8> = vec![];
+        let mut vec = crate::mem::Vec::new_in(crate::mem::allocator());
         question.write(&mut vec);
         assert_eq!(vec, b"\x06\x67\x6f\x6f\x67\x6c\x65\x03\x63\x6f\x6d\x00\x00\x01\x00\x01");
     }
@@ -714,7 +716,7 @@ mod tests {
             queries: vec![query],
             answers: vec![],
         };
-        let mut vec: Vec<u8> = vec![];
+        let mut vec = crate::mem::Vec::new_in(crate::mem::allocator());
         frame.write(&mut vec);
         assert_eq!(&vec[..], b"\x8a\x70\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06\x67\x6f\x6f\x67\x6c\x65\x03\x63\x6f\x6d\x00\x00\x01\x00\x01");
     }
@@ -729,7 +731,59 @@ mod tests {
     fn test_parse_txt_response() {
         let buf: Vec<u8> = b"\x04abcd".to_vec();
         let mut cur = SliceBuf::new(&buf);
-        let expected = TxtReply { length: 4, txt: Cow::Borrowed("abcd") };
+        let expected = TxtReply { length: 4, txt: TxtData::Borrowed("abcd") };
         assert_eq!(TxtReply::parse(&mut cur), Some(expected));
+    }
+
+    /// The blanket `RRParser for CString` cannot see the message a
+    /// compression pointer is relative to, so it must refuse names that use
+    /// one instead of resolving them against the RRDATA slice (wrong base).
+    #[test]
+    fn cstring_parser_refuses_compressed_names() {
+        let data: &[u8] = b"\x03foo\xc0\x0c";
+        let answer = DnsAnswer {
+            name: DnsLabel::new(&[], Some(0x0c)),
+            record_type: 12,
+            class: 1,
+            ttl: 0,
+            data,
+        };
+        assert!(<CString as RRParser>::parse_rr(&answer).is_none());
+
+        // Uncompressed names still resolve.
+        let answer = DnsAnswer {
+            name: DnsLabel::new(&[], Some(0x0c)),
+            record_type: 12,
+            class: 1,
+            ttl: 0,
+            data: b"\x03foo\x03bar\x00",
+        };
+        let parsed = <CString as RRParser>::parse_rr(&answer).unwrap();
+        assert_eq!(parsed.as_bytes(), b"foo.bar");
+    }
+
+    /// RFC 2915: the NAPTR replacement is a domain name — multi-label values
+    /// parse as labels, and a compression pointer is preserved for expansion
+    /// against the message.
+    #[test]
+    fn naptr_replacement_parses_as_a_domain_name() {
+        // order 100, pref 10, flags "S", service "SIP+D2U", empty regexp,
+        // then the replacement as a wire-format name.
+        let data: &[u8] = b"\x00\x64\x00\x0a\x01S\x07SIP+D2U\x00\x07replace\x07example\x03com\x00";
+        let mut cur = SliceBuf::new(data);
+        let naptr = NaptrReply::parse(&mut cur).unwrap();
+        assert_eq!(naptr.replacement.name.len(), 3);
+        assert_eq!(naptr.replacement.offset, None);
+
+        // A compressed replacement keeps the pointer, resolved later against
+        // the full message by `try_cstring`.
+        let data: &[u8] = b"\x00\x64\x00\x0a\x01S\x07SIP+D2U\x00\xc0\x0c";
+        let mut cur = SliceBuf::new(data);
+        let naptr = NaptrReply::parse(&mut cur).unwrap();
+        assert_eq!(naptr.replacement.offset, Some(0x0c));
+        // Offset 12 of the message holds "example.com".
+        let message = b"\x12\x34\x81\x80\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00";
+        let cstring = naptr.replacement.try_cstring(message).unwrap();
+        assert_eq!(cstring.as_bytes(), b"example.com");
     }
 }

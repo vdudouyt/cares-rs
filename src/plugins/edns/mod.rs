@@ -12,10 +12,10 @@
 pub(crate) mod wire;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::mem::HashMap;
 use std::ffi::c_int;
 
-use bytes::BytesMut;
+use crate::mem::ByteBuf;
 
 use self::wire::{CookieVerdict, ServerCookie, EDNS_PACKETSZ};
 use super::{Ctx, Plugin, Reply, Resend, ReceiveVerdict};
@@ -45,25 +45,30 @@ impl AsyncClient {
     }
 
     /// Append the channel's EDNS OPT (ARES_FLAG_EDNS) unless the query has one.
-    pub(crate) fn with_edns(&self, payload: BytesMut) -> Result<BytesMut, AresError> {
+    pub(crate) fn with_edns(&self, payload: ByteBuf) -> Result<ByteBuf, AresError> {
         if wire::has_opt(&payload) {
             return Ok(payload);
         }
         // EDNSPSZ wider than the 16-bit OPT CLASS: rejected before any send.
         let Some(size) = self.edns_udp_size()? else { return Ok(payload) };
-        let mut buf = payload.to_vec();
+        let mut buf = crate::mem::Vec::from_slice_in(&payload, crate::mem::allocator())?;
         if !wire::append_opt(&mut buf, size) {
             return Err(ARES_EFORMERR.into());
         }
-        Ok(BytesMut::from(buf.as_slice()))
+        Ok(buf)
     }
 }
 
 /// The EDNS query plugin: per-server DNS cookie state for the channel, and the
 /// BADCOOKIE / FORMERR re-send decisions.
-#[derive(Default)]
 pub(crate) struct EdnsPlugin {
     cookies: RefCell<HashMap<ServerId, ServerCookie>>,
+}
+
+impl Default for EdnsPlugin {
+    fn default() -> Self {
+        Self { cookies: RefCell::new(crate::mem::hash_map()) }
+    }
 }
 
 impl EdnsPlugin {
@@ -71,14 +76,32 @@ impl EdnsPlugin {
         EdnsPlugin::default()
     }
 
-    /// Pass `server`'s cookie state to `f`; `None` once the server has left the
-    /// list (a lookup from before a server-list change).
-    fn with_cookie<R>(&self, cx: &Ctx, f: impl FnOnce(&mut ServerCookie) -> R) -> Option<R> {
+    /// Pass `server`'s cookie state to `f`, creating it if needed; `None` once
+    /// the server has left the list (a lookup from before a server-list change).
+    fn with_cookie<R>(
+        &self,
+        cx: &Ctx,
+        f: impl FnOnce(&mut ServerCookie) -> R,
+    ) -> Result<Option<R>, fallible_collections2::ReserveError> {
+        if !cx.client.shared.health.borrow().contains(cx.server) {
+            return Ok(None);
+        }
+        let mut cookies = self.cookies.borrow_mut();
+        Ok(Some(f(cookies.entry(cx.server)?.or_default())))
+    }
+
+    /// Like [`with_cookie`](Self::with_cookie), but for read paths that cannot
+    /// propagate allocation failure: a missing entry is served from a temporary
+    /// default rather than inserted.
+    fn with_existing_cookie<R>(&self, cx: &Ctx, f: impl FnOnce(&mut ServerCookie) -> R) -> Option<R> {
         if !cx.client.shared.health.borrow().contains(cx.server) {
             return None;
         }
         let mut cookies = self.cookies.borrow_mut();
-        Some(f(cookies.entry(cx.server).or_default()))
+        match cookies.get_mut(&cx.server) {
+            Some(cookie) => Some(f(cookie)),
+            None => Some(f(&mut ServerCookie::default())),
+        }
     }
 }
 
@@ -88,14 +111,19 @@ impl Plugin for EdnsPlugin {
     /// BADCOOKIE retry must pick up the learned server cookie, a TCP upgrade
     /// must strip it. No OPT on the packet → untouched. `ARES_EFORMERR` means
     /// the rewrite would exceed the 16-bit DNS limit.
-    fn on_send(&self, cx: &Ctx, packet: &mut Vec<u8>) -> Result<(), c_int> {
+    fn on_send(&self, cx: &Ctx, packet: &mut crate::mem::ByteBuf) -> Result<(), c_int> {
         if !wire::has_opt(packet) {
             return Ok(());
         }
         // Cookies are deliberately not used over TCP: strip a stale one (e.g.
         // after a BADCOOKIE-driven upgrade). A server known not to support
         // them, or no longer in the list, gets none either.
-        let cookie = if cx.use_tcp { None } else { self.with_cookie(cx, ServerCookie::cookie_for_query).flatten() };
+        let mut rng = cx.client.shared.rng.borrow_mut();
+        let cookie = if cx.use_tcp {
+            None
+        } else {
+            self.with_cookie(cx, |c| c.cookie_for_query(&mut *rng)).map_err(|_| crate::ffi::error::ARES_ENOMEM)?.flatten()
+        };
         set_cookie(packet, cookie.as_deref())
     }
 
@@ -109,7 +137,7 @@ impl Plugin for EdnsPlugin {
             wire::cookie_option(sent).and_then(|c| c.get(..8)).and_then(|c| c.try_into().ok())
         };
         let rcode = wire::extended_rcode(reply, summarize(reply, 0).rcode);
-        let verdict = self.with_cookie(cx, |cookie| cookie.validate_response(reply, sent_client.as_ref(), rcode));
+        let verdict = self.with_existing_cookie(cx, |cookie| cookie.validate_response(reply, sent_client.as_ref(), rcode));
         match verdict.unwrap_or(CookieVerdict::Accept) {
             CookieVerdict::Accept => ReceiveVerdict::Accept,
             CookieVerdict::Drop => ReceiveVerdict::Drop,
@@ -117,7 +145,7 @@ impl Plugin for EdnsPlugin {
         }
     }
 
-    fn on_reply(&self, cx: &Ctx, reply: Reply, payload: &mut Vec<u8>) -> Option<Resend> {
+    fn on_reply(&self, cx: &Ctx, reply: Reply, payload: &mut crate::mem::ByteBuf) -> Option<Resend> {
         match reply {
             // BADCOOKIE: re-send with the learned server cookie; persistent
             // BADCOOKIE upgrades to TCP.
@@ -140,10 +168,10 @@ impl Plugin for EdnsPlugin {
 
 /// Set (or remove) the packet's COOKIE option; `ARES_EFORMERR` when the
 /// rewrite would exceed the 16-bit DNS limit.
-fn set_cookie(packet: &mut Vec<u8>, cookie: Option<&[u8]>) -> Result<(), c_int> {
-    if wire::set_cookie_option(packet, cookie) {
-        Ok(())
-    } else {
-        Err(ARES_EFORMERR)
+fn set_cookie(packet: &mut crate::mem::ByteBuf, cookie: Option<&[u8]>) -> Result<(), c_int> {
+    match wire::set_cookie_option(packet, cookie) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ARES_EFORMERR),
+        Err(status) => Err(status),
     }
 }

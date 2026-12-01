@@ -1,8 +1,9 @@
 use libc::{bind, close, connect, fcntl, iovec, recvfrom, setsockopt, sockaddr, socket, socklen_t, writev, F_GETFL, F_SETFL, O_NONBLOCK, sockaddr_in, sockaddr_in6, AF_INET, AF_INET6, SOCK_STREAM, SOCK_DGRAM, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
 use std::cell::Cell;
-use std::ffi::{c_int, c_uint, c_void, CStr, CString};
+use std::ffi::{c_int, c_uint, c_void, CStr};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::rc::Rc;
+use crate::mem::Rc;
+use crate::mem::String;
 use std::io;
 use std::io::{Error, ErrorKind};
 use crate::ffi::ares_options::ares_sock_state_cb;
@@ -62,7 +63,7 @@ fn install_socket_functions(
     user_data: *mut c_void,
 ) {
     let factory = CSocketFactory::with_funcs(funcs.clone(), user_data, &channeldata.socket_factory.borrow());
-    channeldata.apply_socket_factory(factory);
+    if let Ok(factory) = factory { channeldata.apply_socket_factory(factory); }
 }
 
 /// Extended socket functions (c-ares 1.34.6), mapped onto `AresSocketFunctions` internally.
@@ -130,6 +131,7 @@ fn install_socket_functions_ex(
         aif_indextoname: ex.aif_indextoname,
     };
     let factory = CSocketFactory::with_ex_funcs(basic, exfuncs, user_data, &channeldata.socket_factory.borrow());
+    let factory = match factory { Ok(factory) => factory, Err(_) => return crate::ffi::error::ARES_ENOMEM };
     channeldata.apply_socket_factory(factory);
     crate::ffi::error::ARES_SUCCESS
 }
@@ -166,7 +168,6 @@ pub(crate) struct ExFuncs {
 }
 
 /// The per-channel socket settings applied to each freshly created fd.
-#[derive(Clone)]
 pub(crate) struct SocketConfig {
     pub send_buf: c_int,
     pub recv_buf: c_int,
@@ -180,6 +181,22 @@ pub(crate) struct SocketConfig {
     pub pending_write_arg: *mut c_void,
 }
 
+impl SocketConfig {
+    pub(crate) fn try_clone(&self) -> Result<Self, crate::mem::NoMemory> {
+        Ok(SocketConfig {
+            send_buf: self.send_buf,
+            recv_buf: self.recv_buf,
+            local_ip4: self.local_ip4,
+            local_ip6: self.local_ip6,
+            local_dev: self.local_dev.clone_in(crate::mem::allocator())?,
+            sock_state_cb: self.sock_state_cb,
+            sock_state_cb_data: self.sock_state_cb_data,
+            pending_write_cb: self.pending_write_cb,
+            pending_write_arg: self.pending_write_arg,
+        })
+    }
+}
+
 impl Default for SocketConfig {
     fn default() -> Self {
         SocketConfig {
@@ -187,7 +204,7 @@ impl Default for SocketConfig {
             recv_buf: 0,
             local_ip4: 0,
             local_ip6: [0; 16],
-            local_dev: String::new(),
+            local_dev: String::new_in(crate::mem::allocator()),
             sock_state_cb: None,
             sock_state_cb_data: std::ptr::null_mut(),
             pending_write_cb: None,
@@ -278,7 +295,6 @@ fn default_setsockopt(fd: ares_socket_t, opt: c_uint, value: &[u8]) -> c_int {
 
 /// The channel's socket source: the user-replaceable C function table, implementing
 /// `SocketFactory` so the engine never sees the table or `user_data`.
-#[derive(Clone)]
 pub struct CSocketFactory {
     funcs: AresSocketFunctions,
     user_data: *mut c_void,
@@ -295,6 +311,22 @@ pub struct CSocketFactory {
     custom: bool,
     /// Socket-option / local-bind / state-callback settings, copied by every rebuild.
     socket: SocketConfig,
+}
+
+impl CSocketFactory {
+    pub(crate) fn try_clone(&self) -> Result<Self, crate::mem::NoMemory> {
+        Ok(Self {
+            funcs: self.funcs.clone(),
+            user_data: self.user_data,
+            create_cb: self.create_cb,
+            create_arg: self.create_arg,
+            config_cb: self.config_cb,
+            config_arg: self.config_arg,
+            ex: self.ex,
+            custom: self.custom,
+            socket: self.socket.try_clone()?,
+        })
+    }
 }
 
 impl Default for CSocketFactory {
@@ -447,8 +479,8 @@ impl Drop for CSocket {
 
 impl CSocketFactory {
     /// New function table; socket-state callbacks are an independent setting, so carry them over.
-    pub(crate) fn with_funcs(funcs: AresSocketFunctions, user_data: *mut c_void, prev: &CSocketFactory) -> Rc<Self> {
-        Rc::new(Self {
+    pub(crate) fn with_funcs(funcs: AresSocketFunctions, user_data: *mut c_void, prev: &CSocketFactory) -> Result<Rc<Self>, crate::mem::NoMemory> {
+        crate::mem::rc(Self {
             funcs,
             user_data,
             create_cb: prev.create_cb,
@@ -457,7 +489,7 @@ impl CSocketFactory {
             config_arg: prev.config_arg,
             ex: None,
             custom: true,
-            socket: prev.socket.clone(),
+            socket: prev.socket.try_clone()?,
         })
     }
 
@@ -467,8 +499,8 @@ impl CSocketFactory {
         ex: ExFuncs,
         user_data: *mut c_void,
         prev: &CSocketFactory,
-    ) -> Rc<Self> {
-        Rc::new(Self {
+    ) -> Result<Rc<Self>, crate::mem::NoMemory> {
+        crate::mem::rc(Self {
             funcs,
             user_data,
             create_cb: prev.create_cb,
@@ -477,13 +509,13 @@ impl CSocketFactory {
             config_arg: prev.config_arg,
             ex: Some(ex),
             custom: true,
-            socket: prev.socket.clone(),
+            socket: prev.socket.try_clone()?,
         })
     }
 
     /// Copy socket-option / local-bind / state-callback settings into a rebuilt factory.
-    pub(crate) fn with_config(&self, socket: SocketConfig) -> Rc<Self> {
-        Rc::new(Self {
+    pub(crate) fn with_config(&self, socket: SocketConfig) -> Result<Rc<Self>, crate::mem::NoMemory> {
+        crate::mem::rc(Self {
             funcs: self.funcs.clone(),
             user_data: self.user_data,
             create_cb: self.create_cb,
@@ -496,8 +528,8 @@ impl CSocketFactory {
         })
     }
 
-    pub fn with_create_cb(&self, cb: ares_sock_create_callback, arg: *mut c_void) -> Rc<Self> {
-        Rc::new(Self {
+    pub fn with_create_cb(&self, cb: ares_sock_create_callback, arg: *mut c_void) -> Result<Rc<Self>, crate::mem::NoMemory> {
+        crate::mem::rc(Self {
             funcs: self.funcs.clone(),
             user_data: self.user_data,
             create_cb: cb,
@@ -506,12 +538,12 @@ impl CSocketFactory {
             config_arg: self.config_arg,
             ex: self.ex,
             custom: self.custom,
-            socket: self.socket.clone(),
+            socket: self.socket.try_clone()?,
         })
     }
 
-    pub fn with_config_cb(&self, cb: ares_sock_config_callback, arg: *mut c_void) -> Rc<Self> {
-        Rc::new(Self {
+    pub fn with_config_cb(&self, cb: ares_sock_config_callback, arg: *mut c_void) -> Result<Rc<Self>, crate::mem::NoMemory> {
+        crate::mem::rc(Self {
             funcs: self.funcs.clone(),
             user_data: self.user_data,
             create_cb: self.create_cb,
@@ -520,7 +552,7 @@ impl CSocketFactory {
             config_arg: arg,
             ex: self.ex,
             custom: self.custom,
-            socket: self.socket.clone(),
+            socket: self.socket.try_clone()?,
         })
     }
 
@@ -528,31 +560,32 @@ impl CSocketFactory {
     /// Uses the extended table's `aif_nametoindex` when installed, else the
     /// platform call for the default table. A custom legacy table has no
     /// adapter, so scoped names cannot be resolved (returns `None`).
-    pub(crate) fn if_nametoindex(&self, name: &str) -> Option<u32> {
-        let cname = CString::new(name).ok()?;
+    pub(crate) fn if_nametoindex(
+        &self,
+        name: &str,
+    ) -> Result<Option<u32>, crate::core::AresError> {
+        let cname = crate::mem::CString::new(name.as_bytes())?;
         if let Some(cb) = self.ex.and_then(|ex| ex.aif_nametoindex) {
             let index = unsafe { cb(cname.as_ptr(), self.user_data) };
-            return (index != 0).then_some(index);
+            return Ok((index != 0).then_some(index));
         }
         if self.custom {
-            return None;
+            return Ok(None);
         }
         let index = unsafe { libc::if_nametoindex(cname.as_ptr()) };
-        (index != 0).then_some(index)
+        Ok((index != 0).then_some(index))
     }
 
     /// Render a scope id as an interface name for a scoped server CSV entry.
     /// Uses the extended table's `aif_indextoname` when installed, else the
     /// platform call for the default table.
-    pub(crate) fn if_indextoname(&self, index: u32) -> Option<String> {
-        // Generous buffer: IF_NAMESIZE is 16 on Linux/BSD.
-        let mut buf = [0 as libc::c_char; 64];
+    pub(crate) fn if_indextoname<'a>(&'a self, index: u32, buf: &'a mut [libc::c_char; 64]) -> Option<&'a CStr> {
         if let Some(cb) = self.ex.and_then(|ex| ex.aif_indextoname) {
             let name = unsafe { cb(index, buf.as_mut_ptr(), buf.len(), self.user_data) };
             if name.is_null() {
                 return None;
             }
-            return Some(unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned());
+            return Some(unsafe { CStr::from_ptr(name) });
         }
         if self.custom {
             return None;
@@ -561,7 +594,7 @@ impl CSocketFactory {
         if name.is_null() {
             None
         } else {
-            Some(unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned())
+            Some(unsafe { CStr::from_ptr(name) })
         }
     }
 
@@ -572,7 +605,7 @@ impl CSocketFactory {
         if fd == ARES_SOCKET_BAD {
             return Err(Error::last_os_error());
         }
-        let sock = Rc::new(CSocket {
+        let sock = crate::mem::rc(CSocket {
             fd,
             funcs: self.funcs.clone(),
             ex: self.ex,
@@ -591,7 +624,7 @@ impl CSocketFactory {
             notified_create: Cell::new(false),
             pending_write_cb: self.socket.pending_write_cb,
             pending_write_arg: self.socket.pending_write_arg,
-        });
+        })?;
         // Apply settings then the configure callback; any failure drops `sock`,
         // closing the fd via CSocket::drop -> aclose and surfacing ECONNREFUSED.
         self.configure(fd, addr.is_ipv4(), socket_type == SOCK_STREAM)?;
@@ -619,7 +652,7 @@ impl CSocketFactory {
                 );
             }
         }
-        Ok(sock)
+        Ok(crate::mem::rc_socket_rc(sock))
     }
 
     /// Apply buffer/device/local-address settings; a legacy custom table owns its
@@ -633,8 +666,8 @@ impl CSocketFactory {
         }
         if !self.socket.local_dev.is_empty() {
             // The option value is a C string: include the trailing NUL in val_size.
-            let mut device = self.socket.local_dev.as_bytes().to_vec();
-            device.push(0);
+            let mut device = crate::mem::Vec::from_slice_in(self.socket.local_dev.as_bytes(), crate::mem::allocator()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            device.push(0).map_err(|_| io::ErrorKind::OutOfMemory)?;
             // Device-bind failure is ignored, matching prior c-ares behavior.
             let _ = self.setsockopt(fd, ARES_SOCKET_OPT_BIND_DEVICE, &device);
         }

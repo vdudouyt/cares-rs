@@ -8,21 +8,24 @@
 
 use std::cell::Cell;
 use std::io;
-use std::rc::Rc;
+use crate::mem::Rc;
 use std::time::Instant;
 
 use crate::async_runtime::reactor::{Reactor, Ready, Source, READ, WRITE};
+use crate::mem::ByteBuf;
 use crate::async_runtime::socket::Socket;
 
 /// The uniform dead-socket error (EOF / hard recv failure).
 pub fn dead() -> io::Error {
-    io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed")
+    // `io::Error::new` boxes the message through the global allocator; a
+    // plain `ErrorKind` carries the same classification without allocating.
+    io::ErrorKind::UnexpectedEof.into()
 }
 
 /// A socket registered with the reactor; dropping it deregisters the fd before
 /// the socket itself closes.
 pub struct AsyncSocket {
-    source: Rc<Source>,
+    source: Source,
     reactor: Rc<Reactor>,
     /// Ticker value of the last read attempt, so a same-turn peek
     /// ([`readable_this_turn`](Self::readable_this_turn)) never re-reads a
@@ -32,9 +35,9 @@ pub struct AsyncSocket {
 }
 
 impl AsyncSocket {
-    pub(super) fn new(sock: Rc<dyn Socket>, reactor: &Rc<Reactor>) -> Rc<Self> {
-        let source = reactor.insert_io(sock.as_raw_fd());
-        Rc::new(AsyncSocket { source, reactor: reactor.clone(), read_tick: Cell::new(None), sock })
+    pub(super) fn new(sock: Rc<dyn Socket>, reactor: &Rc<Reactor>) -> Result<Rc<Self>, crate::mem::NoMemory> {
+        let source = reactor.insert_io(sock.as_raw_fd())?;
+        crate::mem::rc(AsyncSocket { source, reactor: reactor.clone(), read_tick: Cell::new(None), sock })
     }
 
     pub fn get_ref(&self) -> &dyn Socket {
@@ -43,19 +46,19 @@ impl AsyncSocket {
 
     /// Resolves on the next readable report for this fd.
     pub fn readable(&self) -> Ready {
-        Ready::new(self.reactor.clone(), self.source.clone(), READ)
+        Ready::new(self.reactor.clone(), self.source, READ)
     }
 
     /// Resolves on the next writable report for this fd.
     pub fn writable(&self) -> Ready {
-        Ready::new(self.reactor.clone(), self.source.clone(), WRITE)
+        Ready::new(self.reactor.clone(), self.source, WRITE)
     }
 
     /// The caller reported this fd readable in the current turn and nothing has
     /// read since — the peek for a timeout that expired alongside readiness.
     pub(crate) fn readable_this_turn(&self) -> bool {
         let now = self.reactor.ticker();
-        self.source.tick(READ) == now && self.read_tick.get() != Some(now)
+        self.reactor.source_tick(self.source, READ) == Some(now) && self.read_tick.get() != Some(now)
     }
 
     /// One non-blocking stream read, using the reactor scratch and marking this
@@ -63,13 +66,13 @@ impl AsyncSocket {
     /// `Ok(Some(0))` means EOF; `Ok(Some(n))` appended `n` bytes to `out`.
     /// This is internal DNS-pool plumbing: generic callers use
     /// [`read`](Self::read).
-    pub(crate) fn read_stream(&self, out: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    pub(crate) fn read_stream(&self, out: &mut ByteBuf) -> io::Result<Option<usize>> {
         self.read_tick.set(Some(self.reactor.ticker()));
         self.reactor.with_scratch(|scratch| {
-            ensure_scratch(scratch);
+            ensure_scratch(scratch)?;
             match self.sock.recv(scratch) {
                 Ok(n) => {
-                    out.extend_from_slice(&scratch[..n]);
+                    out.extend_from_slice(&scratch[..n]).map_err(|_| io::ErrorKind::OutOfMemory)?;
                     Ok(Some(n))
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
@@ -81,12 +84,12 @@ impl AsyncSocket {
     /// One non-blocking datagram read, using the reactor scratch.
     /// `Ok(None)` means `WouldBlock`; `Ok(Some(frame))` is one datagram,
     /// including a valid zero-length one. Internal to the DNS pools.
-    pub(crate) fn read_datagram(&self) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn read_datagram(&self) -> io::Result<Option<ByteBuf>> {
         self.read_tick.set(Some(self.reactor.ticker()));
         self.reactor.with_scratch(|scratch| {
-            ensure_scratch(scratch);
+            ensure_scratch(scratch)?;
             match self.sock.recv(scratch) {
-                Ok(n) => Ok(Some(scratch[..n].to_vec())),
+                Ok(n) => Ok(Some(ByteBuf::from_slice_in(&scratch[..n], crate::mem::allocator()).map_err(|_| io::ErrorKind::OutOfMemory)?)),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
                 Err(e) => Err(e),
             }
@@ -168,10 +171,11 @@ impl Drop for AsyncSocket {
 }
 
 /// Grow the receive scratch to 64 KB on first use.
-fn ensure_scratch(scratch: &mut Vec<u8>) {
+fn ensure_scratch(scratch: &mut ByteBuf) -> io::Result<()> {
     if scratch.is_empty() {
-        scratch.resize(65_535, 0);
+        scratch.resize(65_535, 0).map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -202,9 +206,10 @@ mod tests {
 
     #[test]
     fn readable_this_turn_needs_a_report_and_is_consumed_by_a_read() {
-        let r = Reactor::new();
-        let sock = Rc::new(Counting { reads: Cell::new(0) });
-        let a = AsyncSocket::new(sock.clone(), &r);
+        let r = Reactor::new().unwrap();
+        let counting = crate::mem::rc(Counting { reads: Cell::new(0) }).unwrap();
+        let sock = crate::mem::rc_socket_rc(counting.clone());
+        let a = AsyncSocket::new(sock.clone(), &r).unwrap();
         assert!(!a.readable_this_turn(), "no report yet (C1)");
 
         let mut rd = Box::pin(a.readable());
@@ -214,7 +219,7 @@ mod tests {
         assert!(a.readable_this_turn());
 
         let _ = a.read_datagram();
-        assert_eq!(sock.reads.get(), 1);
+        assert_eq!(counting.reads.get(), 1);
         assert!(!a.readable_this_turn(), "a read consumes the report");
 
         r.set_ready_fds_with(|_, _| false);
@@ -224,15 +229,15 @@ mod tests {
 
     #[test]
     fn dropping_async_deregisters_its_fd() {
-        let r = Reactor::new();
-        let a = AsyncSocket::new(Rc::new(Counting { reads: Cell::new(0) }), &r);
+        let r = Reactor::new().unwrap();
+        let a = AsyncSocket::new(crate::mem::rc_socket(Counting { reads: Cell::new(0) }).unwrap(), &r).unwrap();
         let mut rd = Box::pin(a.writable());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(rd.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(r.interests(), vec![(11, true)]);
+        assert_eq!(r.interests().unwrap().as_slice(), &[(11, true)]);
         drop(rd);
         drop(a);
-        assert!(r.interests().is_empty());
+        assert!(r.interests().unwrap().is_empty());
     }
 
 }

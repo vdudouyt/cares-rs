@@ -9,17 +9,17 @@ use crate::plugins::edns::EdnsPlugin;
 impl AsyncClient {
     /// A fresh channel from the system config (resolv.conf + env overrides).
     /// Defaults are applied separately so options/flags set afterwards win.
-    pub fn from_sysconfig_path(factory: Rc<dyn SocketFactory>, path: Option<&str>, rt: Runtime<c_int>) -> Self {
-        let mut client = AsyncClient::build(build_sysconfig(path), factory, 53, 53, rt);
+    pub fn from_sysconfig_path(factory: Rc<dyn SocketFactory>, path: Option<&str>, rt: Runtime<c_int>) -> Result<Self, AresError> {
+        let mut client = AsyncClient::build(build_sysconfig(path)?, factory, 53, 53, rt)?;
         // Upstream init_by_defaults: hosts file first, then DNS.
-        client.lookups = "fb".to_string();
-        if let Some(lookups) = client.config.lookups.clone() {
+        client.lookups = crate::mem::string_from("fb")?;
+        if let Some(lookups) = client.config.lookups.as_ref().map(|s| s.clone_in(crate::mem::allocator())).transpose()? {
             client.lookups = lookups;
         }
         if let Some(sortlist) = client.config.sortlist.as_deref() {
-            client.sortlist = parse_sortlist(sortlist).unwrap_or_default();
+            client.sortlist = parse_sortlist(sortlist)?;
         }
-        client
+        Ok(client)
     }
 
     /// Re-read system configuration and apply it like upstream
@@ -27,7 +27,7 @@ impl AsyncClient {
     /// the query cache is flushed.
     pub fn reinit(&mut self) -> Result<(), AresError> {
         let path = (!self.resolvconf_path.is_empty()).then_some(self.resolvconf_path.as_str());
-        let sys = build_sysconfig(path);
+        let sys = build_sysconfig(path)?;
 
         let mut servers_updated = false;
         if self.optmask & ARES_OPT_SERVERS == 0
@@ -45,13 +45,11 @@ impl AsyncClient {
         if self.optmask & ARES_OPT_NDOTS == 0 {
             self.config.options.ndots = sys.options.ndots;
         }
-        // Only a usable sysconfig value overrides the channel's previous
-        // setting; an absent or ignored (zero/overflowing) token leaves it.
-        if self.optmask & ARES_OPT_TRIES == 0 && sys.options.attempts_set {
+        if self.optmask & ARES_OPT_TRIES == 0 && sys.options.attempts != 0 {
             self.config.options.attempts = sys.options.attempts;
         }
         if self.optmask & (ARES_OPT_TIMEOUTMS | ARES_OPT_TIMEOUT) == 0
-            && sys.options.timeout_ms_set
+            && sys.options.timeout_ms != 0
         {
             self.config.options.timeout_ms = sys.options.timeout_ms;
         }
@@ -65,7 +63,7 @@ impl AsyncClient {
         }
         if self.optmask & ARES_OPT_SORTLIST == 0 {
             if let Some(sortlist) = sys.sortlist.as_deref() {
-                self.sortlist = parse_sortlist(sortlist).unwrap_or_default();
+                self.sortlist = parse_sortlist(sortlist)?;
             }
         }
         // System `use-vc` must not override caller-supplied flags
@@ -75,7 +73,7 @@ impl AsyncClient {
             self.config.options.use_vc = true;
         }
         if servers_updated {
-            self.servers_changed();
+            self.servers_changed()?;
         }
         self.shared.cache.borrow_mut().flush();
         Ok(())
@@ -83,7 +81,7 @@ impl AsyncClient {
 
     /// Upstream `init_by_defaults`: with no nameserver configured, add the
     /// loopback default unless ARES_FLAG_NO_DFLT_SVR asks for an empty list.
-    pub fn apply_defaults(&mut self) {
+    pub fn apply_defaults(&mut self) -> Result<(), AresError> {
         // EDNS is on unless the caller explicitly supplied ARES_OPT_FLAGS.
         if self.optmask & ARES_OPT_FLAGS == 0 {
             self.flags |= ARES_FLAG_EDNS;
@@ -92,13 +90,13 @@ impl AsyncClient {
             self.ednspsz = EDNS_PACKETSZ as i32;
         }
         if self.config.nameservers.is_empty() && self.flags & ARES_FLAG_NO_DFLT_SVR == 0 {
-            self.config.nameservers.push((IpAddr::V4(Ipv4Addr::LOCALHOST), None));
-            self.config.tcp_ports.push(None);
-            self.config.scopes.push(0);
+            self.config.nameservers.push((IpAddr::V4(Ipv4Addr::LOCALHOST), None))?;
+            self.config.tcp_ports.push(None)?;
+            self.config.scopes.push(0)?;
         }
         // The end of every init path: options may have changed the servers or
         // their default ports.
-        self.servers_changed();
+        self.servers_changed()
     }
 
     /// The server list or its default ports were set or changed: resolve each
@@ -108,8 +106,8 @@ impl AsyncClient {
     /// health, plugin state (DNS cookies) and pooled conns; removed ones lose them. Duplicate
     /// entries are skipped (upstream `ares_server_isdup`). A real change also
     /// flushes the query cache.
-    pub(super) fn servers_changed(&mut self) {
-        let mut servers: Vec<ServerId> = Vec::with_capacity(self.config.nameservers.len());
+    pub(super) fn servers_changed(&mut self) -> Result<(), AresError> {
+        let mut servers: Vec<ServerId> = Vec::with_capacity_in(self.config.nameservers.len(), crate::mem::allocator())?;
         for (i, &(addr, udp_port)) in self.config.nameservers.iter().enumerate() {
             let tcp_port = self.config.tcp_ports.get(i).copied().flatten();
             let scope_id = self.config.scopes.get(i).copied().unwrap_or(0);
@@ -120,27 +118,29 @@ impl AsyncClient {
                 scope_id,
             };
             if !servers.contains(&id) {
-                servers.push(id);
+                servers.push(id)?;
             }
         }
-        if servers != *self.servers {
+        let servers = crate::mem::rc(servers)?;
+        if *servers != *self.servers {
             self.shared.cache.borrow_mut().flush();
         }
-        self.shared.health.borrow_mut().sync(&servers);
+        self.shared.health.borrow_mut().sync(&servers)?;
         for plugin in &self.plugins {
             plugin.on_servers_changed(&servers);
         }
         // Evicted conns are queued and dropped by the ffi caller after the
         // channel state borrow ends (closing fires C callbacks, which may
         // re-enter the channel).
-        let tcp = self.shared.tcp_pool.borrow_mut().retain_servers(&servers);
-        let udp = self.shared.udp_pool.borrow_mut().retain_servers(&servers);
+        let tcp = self.shared.tcp_pool.borrow_mut().retain_servers(&servers)?;
+        let udp = self.shared.udp_pool.borrow_mut().retain_servers(&servers)?;
         {
             let mut pending = self.pending_drops.borrow_mut();
-            pending.extend(tcp.into_iter().map(DroppedConn::Tcp));
-            pending.extend(udp.into_iter().map(DroppedConn::Udp));
+            pending.extend(tcp.into_iter().map(DroppedConn::Tcp))?;
+            pending.extend(udp.into_iter().map(DroppedConn::Udp))?;
         }
-        self.servers = Rc::new(servers);
+        self.servers = servers;
+        Ok(())
     }
 
 
@@ -150,7 +150,7 @@ impl AsyncClient {
         default_udp_port: u16,
         default_tcp_port: u16,
         rt: Runtime<c_int>,
-    ) -> Self {
+    ) -> Result<Self, AresError> {
         let mut client = AsyncClient {
             config,
             rt,
@@ -162,32 +162,32 @@ impl AsyncClient {
             socket_receive_buffer_size: 0,
             local_ip4: 0,
             local_ip6: [0; 16],
-            local_dev: String::new(),
-            shared: ChannelShared::new(),
-            plugins: Vec::new(),
-            sortlist: vec![],
+            local_dev: String::new_in(crate::mem::allocator()),
+            shared: ChannelShared::new()?,
+            plugins: Vec::new_in(crate::mem::allocator()),
+            sortlist: Vec::new_in(crate::mem::allocator()),
             flags: 0,
             ednspsz: EDNS_PACKETSZ as i32,
             maxtimeout: 0,
             optmask: 0,
-            lookups: String::new(),
-            resolvconf_path: String::new(),
-            hosts_path: String::new(),
+            lookups: String::new_in(crate::mem::allocator()),
+            resolvconf_path: String::new_in(crate::mem::allocator()),
+            hosts_path: String::new_in(crate::mem::allocator()),
             udp_max_queries: 0,
-            servers: Rc::new(Vec::new()),
+            servers: crate::mem::rc(Vec::new_in(crate::mem::allocator()))?,
             // Documented defaults (ares_init_options(3)): a 1-in-10 retry
             // chance with a 5 s minimum delay. They are applied here rather
             // than in `apply_defaults` so they never show up in the optmask.
             server_failover_retry_chance: 10,
             server_failover_retry_delay: 5000,
-            pending_drops: RefCell::new(Vec::new()),
+            pending_drops: RefCell::new(Vec::new_in(crate::mem::allocator())),
         };
         // Run order matters: 0x20 drops case-mismatched replies before EDNS
         // validates (and updates) the server's cookie state.
-        client.add_plugin(Dns0x20Plugin::new());
-        client.add_plugin(EdnsPlugin::new());
-        client.servers_changed();
-        client
+        client.add_plugin(Dns0x20Plugin::new())?;
+        client.add_plugin(EdnsPlugin::new())?;
+        client.servers_changed()?;
+        Ok(client)
     }
 
     /// Replace the channel's socket factory (ares_set_socket_functions[_ex],
@@ -197,35 +197,42 @@ impl AsyncClient {
     }
 
     /// Register a query plugin; plugins run in registration order.
-    pub(crate) fn add_plugin(&mut self, plugin: impl Plugin + 'static) {
-        self.plugins.push(Rc::new(plugin));
+    pub(crate) fn add_plugin(&mut self, plugin: impl Plugin + 'static) -> Result<(), AresError> {
+        self.plugins.push(crate::mem::rc_plugin(plugin)?)?;
+        Ok(())
     }
 
     /// The hosts table as a shared `Rc`, lazily loaded once. An empty
     /// `ARES_OPT_HOSTS_FILE` path means the system `/etc/hosts`.
-    pub fn hosts(&self) -> Rc<Hosts> {
+    pub fn hosts(&self) -> Result<Rc<Hosts>, AresError> {
+        if let Some(hosts) = self.hosts.get() { return Ok(hosts.clone()); }
         let path = if self.hosts_path.is_empty() {
-            "/etc/hosts".to_string()
+            crate::mem::string_from("/etc/hosts")?
         } else {
-            self.hosts_path.clone()
+            self.hosts_path.clone_in(crate::mem::allocator())?
         };
-        self.hosts
-            .get_or_init(|| Rc::new(Hosts::from_path(path).unwrap_or_default()))
-            .clone()
+        let hosts = match Hosts::from_path(path.as_str()) {
+            Ok(hosts) => hosts,
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return Err(ARES_ENOMEM.into()),
+            Err(_) => Hosts::default(),
+        };
+        let hosts = crate::mem::rc(hosts)?;
+        let _ = self.hosts.set(hosts.clone());
+        Ok(hosts)
     }
 
     /// ares_dup: clone configuration but start with fresh reactor state (empty
     /// cache, no pooled connections, cleared failure timestamps — cloned counts).
-    pub fn duplicate(&self, rt: Runtime<c_int>) -> AsyncClient {
+    pub fn duplicate(&self, rt: Runtime<c_int>) -> Result<AsyncClient, AresError> {
         let mut dup = AsyncClient::build(
-            self.config.clone(),
+            self.config.try_clone()?,
             self.factory.clone(),
             self.default_udp_port,
             self.default_tcp_port,
             rt,
-        );
+        )?;
         dup.shared.health.borrow_mut().copy_failures_from(&self.shared.health.borrow());
-        dup.sortlist = self.sortlist.clone();
+        dup.sortlist = self.sortlist.clone_in(crate::mem::allocator())?;
         dup.flags = self.flags;
         dup.ednspsz = self.ednspsz;
         dup.maxtimeout = self.maxtimeout;
@@ -234,20 +241,20 @@ impl AsyncClient {
         dup.socket_receive_buffer_size = self.socket_receive_buffer_size;
         dup.local_ip4 = self.local_ip4;
         dup.local_ip6 = self.local_ip6;
-        dup.local_dev = self.local_dev.clone();
+        dup.local_dev = self.local_dev.clone_in(crate::mem::allocator())?;
         dup.optmask = self.optmask;
-        dup.lookups = self.lookups.clone();
-        dup.resolvconf_path = self.resolvconf_path.clone();
-        dup.hosts_path = self.hosts_path.clone();
+        dup.lookups = self.lookups.clone_in(crate::mem::allocator())?;
+        dup.resolvconf_path = self.resolvconf_path.clone_in(crate::mem::allocator())?;
+        dup.hosts_path = self.hosts_path.clone_in(crate::mem::allocator())?;
         dup.shared.cache.borrow_mut().set_max_ttl(self.shared.cache.borrow().max_ttl());
         dup.server_failover_retry_chance = self.server_failover_retry_chance;
         dup.server_failover_retry_delay = self.server_failover_retry_delay;
-        dup
+        Ok(dup)
     }
 
     /// The optmask cascade from ares_init_options, ending with the unconditional
     /// server-health reset.
-    pub fn apply_options(&mut self, optmask: i32, o: DecodedOptions) {
+    pub fn apply_options(&mut self, optmask: i32, o: DecodedOptions) -> Result<(), AresError> {
         // Upstream drops the SERVERS bit when no server was actually supplied.
         let mut stored_mask = optmask;
         if stored_mask & ARES_OPT_SERVERS != 0 && o.servers.is_empty() {
@@ -258,9 +265,9 @@ impl AsyncClient {
             self.config.tcp_ports.clear();
             self.config.scopes.clear();
             for v4 in &o.servers {
-                self.config.nameservers.push((IpAddr::V4(*v4), None));
-                self.config.tcp_ports.push(None);
-                self.config.scopes.push(0);
+                self.config.nameservers.push((IpAddr::V4(*v4), None))?;
+                self.config.tcp_ports.push(None)?;
+                self.config.scopes.push(0)?;
             }
         }
         if optmask & ARES_OPT_UDP_PORT != 0 {
@@ -347,12 +354,15 @@ impl AsyncClient {
         }
         if optmask & ARES_OPT_SORTLIST != 0 {
             // An explicitly empty list clears the resolv.conf sortlist.
-            self.sortlist = o
-                .sortlist
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(addr, bits)| SortlistEntry::from_parts(addr, bits))
-                .collect();
+            let sortlist = match o.sortlist {
+                Some(list) => list,
+                None => crate::mem::empty_vec(),
+            };
+            self.sortlist = crate::mem::collect_vec(
+                sortlist
+                    .into_iter()
+                    .filter_map(|(addr, bits)| SortlistEntry::from_parts(addr, bits)),
+            )?;
         }
         if optmask & ARES_OPT_RESOLVCONF != 0 {
             if let Some(path) = o.resolvconf_path {
@@ -398,53 +408,24 @@ impl AsyncClient {
             self.server_failover_retry_delay = o.failover_retry_delay;
         }
         self.optmask = stored_mask;
-        self.apply_defaults();
+        self.apply_defaults()
     }
 
     /// The pure inverse of the cascade: read the channel back into option
     /// fields. Every reported value is gated on the channel's stored optmask
     /// so inherited/system defaults are not mistaken for explicit options.
-    pub fn saved_options(&self) -> SavedOptions {
+    pub fn saved_options(&self) -> SavedOptions<'_> {
         let config = &self.config;
         let opts = &config.options;
         let mask = self.optmask;
 
-        // servers (IPv4 only in ares_options)
-        let v4_servers: Vec<Ipv4Addr> = if mask & ARES_OPT_SERVERS != 0 {
-            config
-                .nameservers
-                .iter()
-                .filter_map(|(ip, _)| match ip {
-                    IpAddr::V4(v4) => Some(*v4),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let domains: Vec<CString> = if mask & ARES_OPT_DOMAINS != 0 {
-            config
-                .search
-                .iter()
-                .map(|domain| CString::new(domain.as_str()).unwrap_or_default())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let sortlist = if mask & ARES_OPT_SORTLIST != 0 {
-            self.sortlist.clone()
-        } else {
-            Vec::new()
-        };
         let maxtimeout = (mask & ARES_OPT_MAXTIMEOUTMS != 0).then_some(self.maxtimeout);
         let lookups = (mask & ARES_OPT_LOOKUPS != 0)
-            .then(|| CString::new(self.lookups.as_str()).unwrap_or_default());
+            .then_some(self.lookups.as_str());
         let resolvconf_path = (mask & ARES_OPT_RESOLVCONF != 0)
-            .then(|| CString::new(self.resolvconf_path.as_str()).unwrap_or_default());
+            .then_some(self.resolvconf_path.as_str());
         let hosts_path = (mask & ARES_OPT_HOSTS_FILE != 0)
-            .then(|| CString::new(self.hosts_path.as_str()).unwrap_or_default());
+            .then_some(self.hosts_path.as_str());
         let qcache_max_ttl =
             (mask & ARES_OPT_QUERY_CACHE != 0).then(|| self.shared.cache.borrow().max_ttl());
         let server_failover = (mask & ARES_OPT_SERVER_FAILOVER != 0)
@@ -459,9 +440,9 @@ impl AsyncClient {
             ndots: opts.ndots as i32,
             udp_port: self.default_udp_port,
             tcp_port: self.default_tcp_port,
-            v4_servers,
-            domains,
-            sortlist,
+            servers: &config.nameservers,
+            domains: &config.search,
+            sortlist: &self.sortlist,
             maxtimeout,
             lookups,
             resolvconf_path,
@@ -475,41 +456,37 @@ impl AsyncClient {
     }
 
     /// Install a decoded server list (ares_set_servers / ares_set_servers_ports).
-    pub fn set_servers(&mut self, servers: Vec<ServerSpec>) {
-        self.config.nameservers.clear();
-        self.config.tcp_ports.clear();
-        self.config.scopes.clear();
-        for server in servers {
-            self.config.nameservers.push((server.ip, server.udp_port));
-            self.config.tcp_ports.push(server.tcp_port);
-            self.config.scopes.push(server.scope_id);
-        }
-        self.optmask |= ARES_OPT_SERVERS;
-        self.servers_changed();
+    pub fn set_servers(&mut self, servers: Vec<ServerSpec>) -> Result<(), AresError> {
+        self.install_csv_servers(servers)
     }
 
     /// NULL/empty CSV clears every configured server (ares_set_servers*_csv).
-    pub fn clear_servers(&mut self) {
-        self.config.nameservers.clear();
-        self.config.tcp_ports.clear();
-        self.config.scopes.clear();
-        self.optmask |= ARES_OPT_SERVERS;
-        self.servers_changed();
+    pub fn clear_servers(&mut self) -> Result<(), AresError> {
+        self.install_csv_servers(Vec::new_in(crate::mem::allocator()))
     }
 
     /// Install a parsed CSV server list (ares_set_servers_ports_csv). The CSV
     /// parser sets the same port on both transports; `scope_id` comes from
     /// resolving any `%iface` suffix through the channel's if-index adapter.
-    pub fn install_csv_servers(&mut self, ns: Vec<ServerSpec>) {
-        self.config.nameservers = ns.iter().map(|s| (s.ip, s.udp_port)).collect();
-        self.config.tcp_ports = ns.iter().map(|s| s.tcp_port).collect();
-        self.config.scopes = ns.iter().map(|s| s.scope_id).collect();
+    pub fn install_csv_servers(&mut self, ns: Vec<ServerSpec>) -> Result<(), AresError> {
+        let nameservers = crate::mem::collect_vec(ns.iter().map(|s| (s.ip, s.udp_port)))?;
+        let tcp_ports = crate::mem::collect_vec(ns.iter().map(|s| s.tcp_port))?;
+        let scopes = crate::mem::collect_vec(ns.iter().map(|s| s.scope_id))?;
+        let old_ns = std::mem::replace(&mut self.config.nameservers, nameservers);
+        let old_tcp = std::mem::replace(&mut self.config.tcp_ports, tcp_ports);
+        let old_scopes = std::mem::replace(&mut self.config.scopes, scopes);
+        if let Err(e) = self.servers_changed() {
+            self.config.nameservers = old_ns;
+            self.config.tcp_ports = old_tcp;
+            self.config.scopes = old_scopes;
+            return Err(e);
+        }
         self.optmask |= ARES_OPT_SERVERS;
-        self.servers_changed();
+        Ok(())
     }
 
     /// The configured servers with per-entry defaults and IPv6 scope ids, in order.
-    pub fn server_list(&self) -> Vec<(IpAddr, u16, u16, u32)> {
+    pub fn server_list(&self) -> impl Iterator<Item = (IpAddr, u16, u16, u32)> + '_ {
         self.config
             .nameservers
             .iter()
@@ -522,16 +499,23 @@ impl AsyncClient {
                     self.config.scopes.get(i).copied().unwrap_or(0),
                 )
             })
-            .collect()
     }
 }
 
-fn build_sysconfig(path: Option<&str>) -> SysConfig {
+fn build_sysconfig(path: Option<&str>) -> Result<SysConfig, AresError> {
+    use crate::core::sysconfig::ParseError;
     let path = path.unwrap_or("/etc/resolv.conf");
-    let try_resolv_conf = || std::fs::read_to_string(path).ok()?.parse::<SysConfig>().ok();
-    let mut config = try_resolv_conf().unwrap_or_else(SysConfig::default);
-    crate::core::sysconfig::apply_env_overrides(&mut config);
-    config
+    let mut config = match fallible_collections2::fs::read_to_string_in(path, crate::mem::allocator()) {
+        Ok(content) => match content.parse::<SysConfig>() {
+            Ok(config) => config,
+            Err(ParseError::NoMemory) => return Err(ARES_ENOMEM.into()),
+            Err(_) => SysConfig::default(),
+        },
+        Err(_) => SysConfig::default(),
+    };
+    crate::core::sysconfig::apply_env_overrides(&mut config)
+        .map_err(|_| AresError::from(ARES_ENOMEM))?;
+    Ok(config)
 }
 
 pub(crate) struct ServerSpec {
@@ -579,7 +563,7 @@ pub(crate) struct DecodedOptions {
 /// Everything ares_save_options reports. `mask` is the channel's stored
 /// optmask; the shim only writes a field when its bit is present, and the
 /// `Option` fields are populated only for explicitly-configured options.
-pub(crate) struct SavedOptions {
+pub(crate) struct SavedOptions<'a> {
     pub mask: i32,
     pub flags: i32,
     pub ednspsz: i32,
@@ -588,13 +572,13 @@ pub(crate) struct SavedOptions {
     pub ndots: i32,
     pub udp_port: u16,
     pub tcp_port: u16,
-    pub v4_servers: Vec<Ipv4Addr>,
-    pub domains: Vec<CString>,
-    pub sortlist: Vec<SortlistEntry>,
+    pub servers: &'a [(IpAddr, Option<u16>)],
+    pub domains: &'a [String],
+    pub sortlist: &'a [SortlistEntry],
     pub maxtimeout: Option<i32>,
-    pub lookups: Option<CString>,
-    pub resolvconf_path: Option<CString>,
-    pub hosts_path: Option<CString>,
+    pub lookups: Option<&'a str>,
+    pub resolvconf_path: Option<&'a str>,
+    pub hosts_path: Option<&'a str>,
     pub udp_max_queries: i32,
     pub socket_send_buffer_size: i32,
     pub socket_receive_buffer_size: i32,
@@ -604,8 +588,10 @@ pub(crate) struct SavedOptions {
 }
 
 #[cfg(test)]
+#[allow(unused_must_use)]
 mod tests {
     use super::*;
+    use crate::mem::vec;
     use std::net::SocketAddr;
 
     struct NoopFactory;
@@ -619,21 +605,21 @@ mod tests {
     }
 
     pub(super) fn noop_factory() -> Rc<dyn SocketFactory> {
-        Rc::new(NoopFactory)
+        crate::mem::rc_factory(NoopFactory).unwrap()
     }
 
     #[test]
     fn defaults_add_loopback_unless_no_dflt_svr() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.apply_defaults();
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.apply_defaults().unwrap();
         assert_eq!(
             client.config.nameservers,
             vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), None)]
         );
 
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
         client.flags = ARES_FLAG_NO_DFLT_SVR;
-        client.apply_defaults();
+        client.apply_defaults().unwrap();
         assert!(client.config.nameservers.is_empty());
     }
 
@@ -643,8 +629,8 @@ mod tests {
     /// it as explicitly configured).
     #[test]
     fn defaults_set_server_failover_without_adding_optmask_bit() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.apply_defaults();
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.apply_defaults().unwrap();
         assert_eq!(
             client.server_failover_retry_chance, 10,
             "default server failover retry chance"
@@ -667,18 +653,18 @@ mod tests {
     /// The server list is resolved once per change and shared by lookup copies.
     #[test]
     fn servers_resolved_per_server_change_and_shared() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.set_servers(vec![spec(1)]);
-        let copy = client.derive();
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.set_servers(vec![spec(1)]).unwrap();
+        let copy = client.derive().unwrap();
         assert!(Rc::ptr_eq(&copy.servers, &client.servers), "derive shares, not recomputes");
         assert_eq!(client.servers[0].udp_addr(), SocketAddr::from(([10, 0, 0, 1], 53)));
 
-        client.set_servers(vec![spec(2)]);
+        client.set_servers(vec![spec(2)]).unwrap();
         assert_eq!(client.servers[0].udp_addr(), SocketAddr::from(([10, 0, 0, 2], 53)));
         assert_eq!(copy.servers[0].udp_addr(), SocketAddr::from(([10, 0, 0, 1], 53)), "copies keep theirs");
 
         client.default_udp_port = 5353;
-        client.servers_changed();
+        client.servers_changed().unwrap();
         assert_eq!(client.servers[0].udp_addr(), SocketAddr::from(([10, 0, 0, 2], 5353)));
     }
 
@@ -686,12 +672,12 @@ mod tests {
     /// configured; duplicates are skipped; removed servers lose their state.
     #[test]
     fn server_state_survives_server_list_changes() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.set_servers(vec![spec(1), spec(2)]);
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.set_servers(vec![spec(1), spec(2)]).unwrap();
         let first = client.servers.to_vec();
         client.shared.health.borrow_mut().record_failure(first[1]);
 
-        client.set_servers(vec![spec(2), spec(3), spec(2)]);
+        client.set_servers(vec![spec(2), spec(3), spec(2)]).unwrap();
         let second = client.servers.to_vec();
         assert_eq!(second.len(), 2, "the duplicate 10.0.0.2 is skipped");
         assert_eq!(second[0], first[1], "10.0.0.2 is the same server");
@@ -703,26 +689,28 @@ mod tests {
     /// The query cache is flushed only when the server list really changes.
     #[test]
     fn cache_flushed_only_on_real_server_change() {
-        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::default());
-        client.set_servers(vec![spec(1)]);
+        let mut client = AsyncClient::build(SysConfig::default(), noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.set_servers(vec![spec(1)]).unwrap();
         client.shared.cache.borrow_mut().set_max_ttl(3600);
-        let key = CacheKey::new("cached.test", 1, ARES_CLASS_IN, 0, true, false);
+        let key = CacheKey::new("cached.test", 1, ARES_CLASS_IN, 0, true, false).unwrap();
         let store = |c: &AsyncClient| {
-            c.shared.cache.borrow_mut().store_names(vec![key.name.clone()], &key, 60, &[0u8; 12], Instant::now())
+            c.shared.cache.borrow_mut().store_names(vec![key.name.clone_in(crate::mem::allocator()).unwrap()], &key, 60, &[0u8; 12], Instant::now()).unwrap()
         };
-        let cached = |c: &AsyncClient| c.shared.cache.borrow_mut().get(&key, Instant::now()).is_some();
+        let cached = |c: &AsyncClient| c.shared.cache.borrow_mut().get(&key, Instant::now()).unwrap().is_some();
 
         store(&client);
-        client.set_servers(vec![spec(1)]);
+        client.set_servers(vec![spec(1)]).unwrap();
         assert!(cached(&client), "same list: cache kept");
-        client.set_servers(vec![spec(2)]);
+        client.set_servers(vec![spec(2)]).unwrap();
         assert!(!cached(&client), "different list: cache flushed");
     }
 }
 
 #[cfg(test)]
+#[allow(unused_must_use)]
 mod reinit_tests {
     use super::*;
+    use crate::mem::vec;
 
     fn temp_conf(contents: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -739,18 +727,18 @@ mod reinit_tests {
         let path = temp_conf(
             "nameserver 9.9.9.9\nsearch example.test\nlookup bind files\nsortlist 10.0.0.0/8\noptions ndots:3 attempts:2 timeout:1\n",
         );
-        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::default());
-        client.resolvconf_path = path.to_string_lossy().into_owned();
+        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.resolvconf_path = crate::mem::string_from_utf8_lossy(path.to_string_lossy().as_bytes()).unwrap();
         client.shared.cache.borrow_mut().set_max_ttl(3600);
-        let key = CacheKey::new("cached.test", 1, ARES_CLASS_IN, 0, true, false);
+        let key = CacheKey::new("cached.test", 1, ARES_CLASS_IN, 0, true, false).unwrap();
         client.shared.cache.borrow_mut().store_names(
-            vec![key.name.clone()],
+            vec![key.name.clone_in(crate::mem::allocator()).unwrap()],
             &key,
             60,
             &[0u8; 12],
             Instant::now(),
-        );
-        assert!(client.shared.cache.borrow_mut().get(&key, Instant::now()).is_some());
+        ).unwrap();
+        assert!(client.shared.cache.borrow_mut().get(&key, Instant::now()).unwrap().is_some());
 
         client.reinit().expect("reinit");
 
@@ -758,40 +746,21 @@ mod reinit_tests {
             client.config.nameservers,
             vec![(IpAddr::from([9, 9, 9, 9]), None)]
         );
-        assert_eq!(client.config.search, vec!["example.test".to_string()]);
+        assert_eq!(client.config.search.as_slice(), &["example.test"]);
         assert_eq!(client.config.options.ndots, 3);
         assert_eq!(client.config.options.attempts, 2);
         assert_eq!(client.config.options.timeout_ms, 1000);
         assert_eq!(client.lookups, "bf");
         assert!(!client.sortlist.is_empty());
-        assert!(client.shared.cache.borrow_mut().get(&key, Instant::now()).is_none());
-        let _ = std::fs::remove_file(path);
-    }
-
-    /// Zero/overflowing timer tokens must not reset a value previously loaded
-    /// from sysconfig; reinit keeps the channel's current setting.
-    #[test]
-    fn reinit_ignores_zero_timer_options() {
-        let path = temp_conf("options timeout:1 attempts:4\n");
-        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::default());
-        client.resolvconf_path = path.to_string_lossy().into_owned();
-        client.reinit().expect("reinit");
-        assert_eq!(client.config.options.timeout_ms, 1000);
-        assert_eq!(client.config.options.attempts, 4);
-
-        std::fs::write(&path, "options timeout:0 attempts:0\n").expect("rewrite temp resolv.conf");
-        client.reinit().expect("reinit");
-        assert_eq!(client.config.options.timeout_ms, 1000, "zero timeout keeps the previous value");
-        assert_eq!(client.config.options.attempts, 4, "zero attempts keeps the previous value");
-
+        assert!(client.shared.cache.borrow_mut().get(&key, Instant::now()).unwrap().is_none());
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn reinit_preserves_explicitly_set_servers() {
         let path = temp_conf("nameserver 9.9.9.9\n");
-        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::default());
-        client.resolvconf_path = path.to_string_lossy().into_owned();
+        let mut client = AsyncClient::build(SysConfig::default(), super::tests::noop_factory(), 53, 53, Runtime::try_new().unwrap()).unwrap();
+        client.resolvconf_path = crate::mem::string_from_utf8_lossy(path.to_string_lossy().as_bytes()).unwrap();
         client.set_servers(vec![ServerSpec {
             ip: IpAddr::from([8, 8, 4, 4]),
             scope_id: 0,

@@ -24,17 +24,18 @@ pub(crate) use lookups::*;
 pub(crate) use packet::*;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::ffi::{c_int, CString};
+use std::ffi::c_int;
+
+use crate::mem::{CString, String, Vec};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::pin;
 use std::task::Poll;
-use std::rc::Rc;
+use crate::mem::Rc;
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, BytesMut};
+use crate::mem::{BufMut, ByteBuf};
 use futures_util::{select_biased, FutureExt};
-use rand::Rng;
 
 use crate::core::cache::{CacheKey, QueryCache};
 use crate::core::conn::Conn;
@@ -44,9 +45,8 @@ use crate::async_runtime::Runtime;
 use crate::core::hostent::Hostent;
 use crate::core::hostfile::{AddressFamily, HostLookup, Hosts};
 use crate::core::lookup::{
-    is_localhost, is_onion_domain, qid_matches, same_questions, summarize, SearchPlan,
-    ServerHealth, ServerId, AF_INET, AF_INET6, RCODE_NOTIMP, RCODE_REFUSED, RCODE_SERVFAIL,
-    RTYPE_A, RTYPE_AAAA,
+    is_localhost, is_onion_domain, qid_matches, same_questions, summarize, SearchPlan, ServerHealth, ServerId,
+    AF_INET, AF_INET6, RCODE_NOTIMP, RCODE_REFUSED, RCODE_SERVFAIL, RTYPE_A, RTYPE_AAAA,
 };
 use crate::core::dns_record::{ares_dns_record_t, class_isvalid, parse_record, rec_type_isvalid, write_record};
 use crate::plugins::edns::wire::EDNS_PACKETSZ;
@@ -64,7 +64,7 @@ use crate::core::sysconfig::SysConfig;
 use crate::core::AresError;
 use crate::ffi::dns_record::ARES_CLASS_IN;
 use crate::ffi::ares_options::{
-    ARES_FLAG_DNS0x20, ARES_FLAG_EDNS, ARES_FLAG_IGNTC, ARES_FLAG_NO_DFLT_SVR, ARES_FLAG_NOALIASES,
+    ARES_FLAG_EDNS, ARES_FLAG_IGNTC, ARES_FLAG_NO_DFLT_SVR, ARES_FLAG_NOALIASES,
     ARES_FLAG_NOCHECKRESP, ARES_FLAG_NORECURSE, ARES_FLAG_NOSEARCH, ARES_FLAG_PRIMARY,
     ARES_FLAG_STAYOPEN, ARES_FLAG_USEVC, ARES_OPT_DOMAINS, ARES_OPT_EDNSPSZ,
     ARES_OPT_EVENT_THREAD, ARES_OPT_FLAGS,
@@ -166,26 +166,38 @@ pub(crate) struct ChannelShared {
     pub server_state_hook: RefCell<Option<ServerStateHook>>,
     /// The channel's in-flight transaction ids.
     pub qids: RefCell<QidRegistry>,
+    /// Channel-owned, nonallocating RNG state (ChaCha12). Seeded once from the
+    /// OS; all per-query randomness comes from this instance.
+    pub rng: RefCell<rand::rngs::StdRng>,
 }
 
 impl ChannelShared {
-    pub(crate) fn new() -> Rc<Self> {
-        Rc::new(ChannelShared {
+    pub(crate) fn new() -> Result<Rc<Self>, AresError> {
+        use rand::{RngCore, SeedableRng};
+        let mut seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        Ok(crate::mem::rc(ChannelShared {
             health: RefCell::new(ServerHealth::default()),
             cache: RefCell::new(QueryCache::default()),
             tcp_pool: RefCell::new(TcpPool::new()),
             udp_pool: RefCell::new(UdpPool::new()),
             server_state_hook: RefCell::new(None),
             qids: RefCell::new(QidRegistry::default()),
-        })
+            rng: RefCell::new(rand::rngs::StdRng::from_seed(seed)),
+        })?)
+    }
+
+    pub(crate) fn next_u16(&self) -> u16 {
+        use rand::Rng;
+        self.rng.borrow_mut().r#gen()
     }
 }
 
 impl AsyncClient {
     /// Mint the per-lookup copy every entry shim runs on: clone config and
     /// shared `Rc`s (the server list included).
-    pub(crate) fn derive(&self) -> Self {
-        self.hosts();
+    pub(crate) fn derive(&self) -> Result<Self, AresError> {
+        self.hosts()?;
         self.copy()
     }
 
@@ -193,46 +205,47 @@ impl AsyncClient {
     /// caller drops them after releasing the channel state borrow: closing a
     /// conn fires the socket-state callback, which may re-enter the channel.
     pub(crate) fn take_pending_drops(&self) -> Vec<DroppedConn> {
-        std::mem::take(&mut *self.pending_drops.borrow_mut())
+        std::mem::replace(&mut *self.pending_drops.borrow_mut(), crate::mem::empty_vec())
     }
 
     /// The per-lookup copy without the lazy hosts load: `derive` minus the
     /// hosts load, for a lookup copy (hosts already loaded) that needs a copy
     /// of its own, e.g. to spawn a failover probe.
-    fn copy(&self) -> Self {
-        AsyncClient {
-            config: self.config.clone(),
+    fn copy(&self) -> Result<Self, AresError> {
+        let alloc = crate::mem::allocator();
+        Ok(AsyncClient {
+            config: self.config.try_clone()?,
             rt: self.rt.handle(),
             factory: self.factory.clone(),
-            hosts: OnceCell::from(self.hostsfile()),
+            hosts: self.hosts.clone(),
             default_udp_port: self.default_udp_port,
             default_tcp_port: self.default_tcp_port,
             socket_send_buffer_size: self.socket_send_buffer_size,
             socket_receive_buffer_size: self.socket_receive_buffer_size,
             local_ip4: self.local_ip4,
             local_ip6: self.local_ip6,
-            local_dev: self.local_dev.clone(),
+            local_dev: self.local_dev.clone_in(alloc)?,
             shared: self.shared.clone(),
-            plugins: self.plugins.clone(),
-            sortlist: self.sortlist.clone(),
+            plugins: self.plugins.clone_in(alloc)?,
+            sortlist: self.sortlist.clone_in(alloc)?,
             flags: self.flags,
             ednspsz: self.ednspsz,
             maxtimeout: self.maxtimeout,
             optmask: self.optmask,
-            lookups: self.lookups.clone(),
-            resolvconf_path: self.resolvconf_path.clone(),
-            hosts_path: self.hosts_path.clone(),
+            lookups: self.lookups.clone_in(alloc)?,
+            resolvconf_path: self.resolvconf_path.clone_in(alloc)?,
+            hosts_path: self.hosts_path.clone_in(alloc)?,
             udp_max_queries: self.udp_max_queries,
             servers: self.servers.clone(),
             server_failover_retry_chance: self.server_failover_retry_chance,
             server_failover_retry_delay: self.server_failover_retry_delay,
-            pending_drops: RefCell::new(Vec::new()),
-        }
+            pending_drops: RefCell::new(crate::mem::empty_vec()),
+        })
     }
 
     /// The hosts table; empty only on the channel-owned instance before first use.
-    fn hostsfile(&self) -> Rc<Hosts> {
-        self.hosts.get().cloned().unwrap_or_default()
+    fn hostsfile(&self) -> Option<&Hosts> {
+        self.hosts.get().map(|h| &**h)
     }
 
     /// Hosts lookup honouring ARES_AI_ENVHOSTS (`CARES_HOSTS`); HOSTALIASES
@@ -242,18 +255,27 @@ impl AsyncClient {
         name: &str,
         family: AddressFamily,
         use_env: bool,
-    ) -> Option<HostLookup> {
+    ) -> Result<Option<HostLookup>, AresError> {
         if use_env {
-            if let Ok(path) = std::env::var("CARES_HOSTS") {
-                return Hosts::from_path(path).ok().and_then(|h| h.lookup(name, family));
+            if let Ok(Some(path)) = fallible_collections2::env::var_in("CARES_HOSTS", crate::mem::allocator()) {
+                return match Hosts::from_path(path.as_str()) {
+                    Ok(hosts) => hosts.lookup(name, family),
+                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                        Err(ARES_ENOMEM.into())
+                    }
+                    Err(_) => Ok(None),
+                };
             }
         }
-        self.hostsfile().lookup(name, family)
+        match self.hostsfile() {
+            Some(hosts) => hosts.lookup(name, family),
+            None => Ok(None),
+        }
     }
 
     /// ares_gethostbyname_file: a synchronous hosts-file-only lookup.
     pub(crate) fn gethostbyname_file(&self, name: &str, family: i32) -> Result<Hostent, AresError> {
-        hosts_file_lookup(self, name, family).map(Hostent::from_lookup)
+        hosts_file_lookup(self, name, family).and_then(Hostent::from_lookup)
     }
 
     /// ARES_FLAG_NORECURSE clears the RD bit in constructed queries.
@@ -269,29 +291,29 @@ impl AsyncClient {
     /// (`ares_get_server_addr`); the transport is `tcp`. A server no longer in
     /// the list (it changed under the query) is not reported.
     fn fire_server_state_callbacks(&self, server: ServerId, ok: bool, tcp: bool) {
-        let hook = self.shared.server_state_hook.borrow().clone();
+        let hook = *self.shared.server_state_hook.borrow();
         let Some(hook) = hook else { return };
         if self.servers.contains(&server) {
-            hook(server.udp_addr(), ok, tcp);
+            hook.call(server.udp_addr(), ok, tcp);
         }
     }
 }
 
 /// The server-state callback as core sees it: `(server address, ok, tcp)`.
-pub(crate) type ServerStateHook = Rc<dyn Fn(SocketAddr, bool, bool)>;
+pub(crate) type ServerStateHook = crate::ffi::channel::ServerStateHook;
 
 /// A hostent lifecycle's result plus its timeout count, for `ares_host_callback`.
 pub(crate) type HostReply = (Result<Hostent, AresError>, c_int);
 
 /// What the raw (ares_query / ares_send) lifecycle delivers to C.
 pub(crate) enum Delivery {
-    Raw { result: Result<Vec<u8>, c_int>, timeouts: c_int },
+    Raw { result: Result<crate::mem::ByteBuf, c_int>, timeouts: c_int },
 }
 
 fn hosts_file_lookup(st: &AsyncClient, name: &str, family: i32) -> Result<HostLookup, AresError> {
     let family_filter = AddressFamily::from_af(family).ok_or(ARES_ENOTFOUND)?;
 
-    let lookup = st.hosts().lookup(name, family_filter).ok_or(ARES_ENOTFOUND)?;
+    let lookup = st.hosts()?.lookup(name, family_filter)?.ok_or(ARES_ENOTFOUND)?;
     if lookup.addrs.is_empty() {
         return Err(ARES_ENOTFOUND.into());
     }
@@ -303,4 +325,4 @@ fn no_servers(st: &AsyncClient) -> bool {
 }
 
 /// One `run_reserved_query()`'s result plus its timed-out attempt count.
-type QueryOutcome = (Result<Vec<u8>, c_int>, c_int);
+type QueryOutcome = (Result<crate::mem::ByteBuf, c_int>, c_int);

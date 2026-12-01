@@ -9,6 +9,11 @@ use crate::core::nameinfo::NameinfoReply;
 use crate::core::cache::{CacheKey, QueryCache};
 use std::cell::RefCell;
 
+fn derive_client(channel: &ChannelData, failed: impl FnOnce(c_int)) -> Option<crate::core::async_client::AsyncClient> {
+    let result = channel.state.borrow().derive();
+    match result { Ok(client) => Some(client), Err(e) => { failed(e.code()); None } }
+}
+
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ares_gethostbyname(channel: Channel, hostname: *const c_char, family: c_int, callback: ares_host_callback, arg: *mut c_void) {
@@ -19,8 +24,15 @@ pub unsafe extern "C" fn ares_gethostbyname(channel: Channel, hostname: *const c
     }
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return; };
     let hostname = unsafe { cstr_lossy(hostname) };
-    let client = channeldata.state.borrow().derive();
-    let fut = client.gethostbyname(hostname.to_string(), family);
+    let hostname = match crate::mem::string_from(hostname) {
+        Ok(name) => name,
+        Err(_) => {
+            unsafe { callback(arg, ARES_ENOMEM, 0, std::ptr::null_mut()) };
+            return;
+        }
+    };
+    let Some(client) = derive_client(channeldata, |e| on_hostent_reply(callback, arg, Err(e))) else { return; };
+    let fut = client.gethostbyname(hostname, family);
     channeldata.spawn(fut, move |r| on_hostent_reply(callback, arg, r));
 }
 
@@ -37,8 +49,10 @@ pub unsafe extern "C" fn ares_gethostbyname_file(channel: *mut ChannelData, name
     let result = channeldata.state.borrow().gethostbyname_file(name_str, family);
     match result {
         Ok(bp) => {
-            unsafe { *host = build_hostent(bp) };
-            ARES_SUCCESS
+            match unsafe { build_hostent(bp) } {
+                Ok(ptr) => { unsafe { *host = ptr }; ARES_SUCCESS }
+                Err(e) => e,
+            }
         }
         Err(status) => status.code(),
     }
@@ -62,7 +76,7 @@ pub unsafe extern "C" fn ares_gethostbyaddr(channel: Channel, addr: *const c_voi
         unsafe { callback(arg, ARES_ENOTIMP, 0, std::ptr::null_mut()) };
         return;
     };
-    let client = channeldata.state.borrow().derive();
+    let Some(client) = derive_client(channeldata, |e| on_hostent_reply(callback, arg, Err(e))) else { return; };
     let fut = client.gethostbyaddr(ip, family);
     channeldata.spawn(fut, move |r| on_hostent_reply(callback, arg, r));
 }
@@ -84,9 +98,16 @@ pub unsafe extern "C" fn ares_search(channel: Channel, name: *const c_char, dnsc
         unsafe { callback(arg, status.code(), 0, std::ptr::null_mut(), 0) };
         return;
     }
-    let client = channeldata.state.borrow().derive();
+    let name = match crate::mem::string_from(name_str) {
+        Ok(name) => name,
+        Err(_) => {
+            unsafe { callback(arg, ARES_ENOMEM, 0, std::ptr::null_mut(), 0) };
+            return;
+        }
+    };
+    let Some(client) = derive_client(channeldata, |e| on_raw_reply(callback, arg, Err(e))) else { return; };
     let fut = client.search(
-        name_str.to_string(),
+        name,
         dnsclass as u32,
         dnstype as u32,
         false,
@@ -95,16 +116,22 @@ pub unsafe extern "C" fn ares_search(channel: Channel, name: *const c_char, dnsc
 }
 
 /// # Safety
-/// `channel` must be a valid channel and `name` a valid NUL-terminated C string.
+/// `channel` must be a valid channel; `name` must be NULL or a valid NUL-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn ares_query(channel: Channel, name: *const c_char, dnsclass: c_int, dnstype: c_int, callback: ares_callback, arg: *mut c_void) {
     let Some(callback) = callback else { return; };
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return; };
+    // Upstream DefensiveCoding: a NULL name reports EFORMERR through the
+    // callback rather than dereferencing it.
+    if name.is_null() {
+        on_raw_reply(callback, arg, Err(ARES_EFORMERR));
+        return;
+    }
     let name = unsafe { cstr_lossy(name) };
     let payload = { channeldata.state.borrow().query_payload(name, dnstype as u32, dnsclass as u32) };
     match payload {
         Ok(payload) => {
-            let client = channeldata.state.borrow().derive();
+            let Some(client) = derive_client(channeldata, |e| on_raw_reply(callback, arg, Err(e))) else { return; };
                     let fut = client.query_raw(payload);
             channeldata.spawn(fut, move |r| on_raw_reply(callback, arg, r));
         }
@@ -161,21 +188,41 @@ fn query_dnsrec_record(
             return status;
         }
     };
-    // Cache probe: hoisted so the cache RefMut drops before the C callback;
-    // holding it across a re-entrant cache access would panic
-    // (tests/reentrant_callback.rs).
-    let cache_key = CacheKey::new(
+    // Cache probe: both RefCell guards must drop before any C callback can
+    // fire in the error arms below — a re-entrant mutating call (upstream
+    // documents callbacks may call back into the channel) would otherwise hit
+    // a live `Ref`/`RefMut` and panic out through the FFI boundary
+    // (tests/reentrant_callback.rs, tests/query_dnsrec_oom_reentry.rs).
+    // Match-scrutinee temporaries live through the arms, so the borrows are
+    // computed in their own statements first.
+    let rd = channeldata.state.borrow().recursion_desired();
+    let cache_key = match CacheKey::new(
         name,
         dnstype as u16,
         dnsclass as u16,
         0,
-        channeldata.state.borrow().recursion_desired(),
+        rd,
         false,
-    );
-    let cached = channeldata.state.borrow().shared.cache.borrow_mut().get(&cache_key, Instant::now());
+    ) {
+        Ok(key) => key,
+        Err(e) => {
+            let status = e.code();
+            unsafe { callback(arg, status, 0, std::ptr::null_mut()) };
+            return status;
+        }
+    };
+    let cache_result =
+        channeldata.state.borrow().shared.cache.borrow_mut().get(&cache_key, Instant::now());
+    let cached = match cache_result {
+        Ok(cached) => cached,
+        Err(e) => {
+            let status = e.code();
+            unsafe { callback(arg, status, 0, std::ptr::null_mut()) };
+            return status;
+        }
+    };
     if let Some(cached_buf) = cached {
-        if let Ok(rec) = crate::core::dns_record::parse_record(&cached_buf, 0) {
-            let dnsrec = Box::into_raw(Box::new(rec));
+        if let Ok(dnsrec) = crate::core::dns_record::parse_record(&cached_buf, 0).and_then(dns_record::record_into_raw) {
             unsafe { callback(arg, ARES_SUCCESS, 0, dnsrec) };
             unsafe { crate::ffi::dns_record::ares_dns_record_destroy(dnsrec) };
             return ARES_SUCCESS;
@@ -184,7 +231,7 @@ fn query_dnsrec_record(
     if !qid.is_null() {
         unsafe { *qid = payload.qid(); }
     }
-    let client = channeldata.state.borrow().derive();
+    let Some(client) = derive_client(channeldata, |e| unsafe { callback(arg, e, 0, std::ptr::null()) }) else { return ARES_ENOMEM; };
     let shared = client.shared.clone();
     let fut = client.query_raw(payload);
     channeldata.spawn(fut, move |r| {
@@ -239,7 +286,7 @@ fn search_dnsrec_record(
         }
     };
     let Some(channeldata) = channeldata else { return ARES_EFORMERR; };
-    let client = channeldata.state.borrow().derive();
+    let Some(client) = derive_client(channeldata, |e| unsafe { callback(arg, e, 0, std::ptr::null()) }) else { return ARES_ENOMEM; };
     let shared = client.shared.clone();
     let fut = client.search_dnsrec(template, true);
     channeldata.spawn(fut, move |r| on_dnsrec_reply(callback, arg, &shared.cache, None, r));
@@ -264,7 +311,7 @@ pub unsafe extern "C" fn ares_getnameinfo(channel: Channel, sa: *const libc::soc
 
     // Synchronous short-circuits (service-only / NUMERICHOST / no-servers) fire
     // re-entrantly on the first advance.
-    let client = channeldata.state.borrow().derive();
+    let Some(client) = derive_client(channeldata, |e| on_nameinfo_reply(callback, arg, Err(e))) else { return; };
     let fut = client.getnameinfo(addr_info, flags);
     channeldata.spawn(fut, move |r| on_nameinfo_reply(callback, arg, r));
 }
@@ -272,7 +319,7 @@ pub unsafe extern "C" fn ares_getnameinfo(channel: Channel, sa: *const libc::soc
 /// ares_query / ares_send / ares_search → `ares_callback`.
 pub(crate) fn on_raw_reply(callback: AresCallback, arg: *mut c_void, r: Result<Delivery, c_int>) {
     let (res, timeouts): (Result<&[u8], c_int>, c_int) = match &r {
-        Ok(Delivery::Raw { result, timeouts }) => (result.as_deref().map_err(|&e| e), *timeouts),
+        Ok(Delivery::Raw { result, timeouts }) => (result.as_ref().map(|v| v.as_slice()).map_err(|&e| e), *timeouts),
         Err(status) => (Err(*status), 0),
     };
     match res {
@@ -290,7 +337,7 @@ pub(crate) fn on_send_raw_reply(callback: AresCallback, arg: *mut c_void, cache:
     match result {
         Ok(buf) => {
             if let Some(key) = key {
-                cache.borrow_mut().store_reply(&key, &buf, Instant::now());
+                let _ = cache.borrow_mut().store_reply(&key, &buf, Instant::now());
             }
             unsafe { callback(arg, ARES_SUCCESS, timeouts, buf.as_ptr() as *mut u8, buf.len() as c_int) };
         }
@@ -307,11 +354,10 @@ pub(crate) fn on_dnsrec_reply(callback: AresCallbackDnsRec, arg: *mut c_void, ca
     match result {
         Ok(buf) => {
             if let Some(key) = key {
-                cache.borrow_mut().store_reply(&key, &buf, Instant::now());
+                let _ = cache.borrow_mut().store_reply(&key, &buf, Instant::now());
             }
-            match crate::core::dns_record::parse_record(&buf, 0) {
-                Ok(rec) => {
-                    let dnsrec = Box::into_raw(Box::new(rec));
+            match crate::core::dns_record::parse_record(&buf, 0).and_then(dns_record::record_into_raw) {
+                Ok(dnsrec) => {
                     unsafe { callback(arg, ARES_SUCCESS, timeouts as usize, dnsrec) };
                     unsafe { crate::ffi::dns_record::ares_dns_record_destroy(dnsrec) };
                 }
@@ -328,9 +374,13 @@ pub(crate) fn on_hostent_reply(callback: AresHostCallback, arg: *mut c_void, r: 
         Ok((inner, timeouts)) => {
             match inner {
                 Ok(hostent) => {
-                    let c_hostent = unsafe { build_hostent(hostent) };
-                    unsafe { callback(arg, ARES_SUCCESS, timeouts, c_hostent) };
-                    unsafe { ares_free_hostent(c_hostent) };
+                    match unsafe { build_hostent(hostent) } {
+                        Ok(ptr) => {
+                            unsafe { callback(arg, ARES_SUCCESS, timeouts, ptr) };
+                            unsafe { ares_free_hostent(ptr) };
+                        }
+                        Err(e) => unsafe { callback(arg, e, timeouts, std::ptr::null_mut()) },
+                    }
                 }
                 Err(e) => unsafe { callback(arg, e.code(), timeouts, std::ptr::null_mut()) },
             }
@@ -355,15 +405,10 @@ pub(crate) fn on_nameinfo_reply(callback: AresNameinfoCallback, arg: *mut c_void
 pub(crate) fn on_addrinfo_reply(callback: AresAddrInfoCallback, arg: *mut c_void, port: u16, r: Result<AddrInfoOut, c_int>) {
     match r {
         Ok(out) if out.status.code() == ARES_SUCCESS => {
-            let nodes = crate::ffi::addrinfo::nodes_from_addr_records(
-                &out.records,
-                port,
-                out.socktype,
-                out.protocol,
-            );
-            let cnames = crate::ffi::addrinfo::cnames_from_entries(&out.cnames);
-            let ai = crate::ffi::addrinfo::build_ares_addrinfo(&out.name, nodes, cnames);
-            unsafe { callback(arg, ARES_SUCCESS, out.timeouts, ai) };
+            match crate::ffi::addrinfo::build_ares_addrinfo(&out, port) {
+                Ok(ai) => unsafe { callback(arg, ARES_SUCCESS, out.timeouts, ai) },
+                Err(e) => unsafe { callback(arg, e, out.timeouts, std::ptr::null_mut()) },
+            }
         }
         Ok(out) => unsafe { callback(arg, out.status.code(), out.timeouts, std::ptr::null_mut()) },
         Err(status) => unsafe { callback(arg, status, 0, std::ptr::null_mut()) },
@@ -418,6 +463,43 @@ fn service_port_or_callback(
     }
 }
 
+/// The address(es) for a NULL-node `ares_getaddrinfo` call (upstream
+/// `ares_append_nulladdr`): the wildcard with `AI_PASSIVE`, the loopback
+/// without, for each requested family; IPv6 before IPv4 for `AF_UNSPEC`.
+/// An unsupported family reports `ARES_ENOTIMP` like the named path.
+fn null_node_addrinfo(
+    ai_family: c_int,
+    ai_flags: c_int,
+    socktype: c_int,
+    protocol: c_int,
+) -> Result<AddrInfoOut, c_int> {
+    let families: &[c_int] = match ai_family {
+        libc::AF_INET => &[libc::AF_INET],
+        libc::AF_INET6 => &[libc::AF_INET6],
+        libc::AF_UNSPEC => &[libc::AF_INET6, libc::AF_INET],
+        _ => return Err(ARES_ENOTIMP),
+    };
+    let wildcard = ai_flags & crate::ffi::ARES_AI_PASSIVE != 0;
+    let mut records: crate::mem::Vec<crate::core::packets::AddrRecord> = crate::mem::empty_vec();
+    for &family in families {
+        let ip = match (family, wildcard) {
+            (libc::AF_INET, true) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            (libc::AF_INET, false) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            (_, true) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            (_, false) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        };
+        records.push(crate::core::packets::AddrRecord { ip, ttl: 0 }).map_err(|_| ARES_ENOMEM)?;
+    }
+    Ok(AddrInfoOut::success(
+        crate::mem::string(),
+        records,
+        crate::mem::empty_vec(),
+        socktype,
+        protocol,
+        0,
+    ))
+}
+
 #[no_mangle]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ares_getaddrinfo(
@@ -437,11 +519,29 @@ pub unsafe extern "C" fn ares_getaddrinfo(
         return;
     };
 
+    // A NULL node is the documented POSIX service-only lookup (upstream
+    // `ares_append_nulladdr`): AI_PASSIVE yields the wildcard address of each
+    // requested family, anything else the loopback address; no DNS query runs.
+    if name.is_null() {
+        match null_node_addrinfo(ai_family, ai_flags, ai_socktype, ai_protocol) {
+            Ok(out) => on_addrinfo_reply(callback, arg, port, Ok(out)),
+            Err(status) => on_addrinfo_reply(callback, arg, port, Err(status)),
+        }
+        return;
+    }
+
     // A synchronous preflight hit (IP literal / hosts file) fires re-entrantly.
     let hostname_raw = unsafe { cstr_lossy(name) };
-    let client = channeldata.state.borrow().derive();
+    let hostname = match crate::mem::string_from(hostname_raw) {
+        Ok(name) => name,
+        Err(_) => {
+            on_addrinfo_reply(callback, arg, port, Err(ARES_ENOMEM));
+            return;
+        }
+    };
+    let Some(client) = derive_client(channeldata, |e| on_addrinfo_reply(callback, arg, port, Err(e))) else { return; };
     let fut = client.getaddrinfo(
-        hostname_raw.to_string(),
+        hostname,
         ai_family,
         ai_flags,
         ai_socktype,
@@ -504,7 +604,7 @@ fn send_raw_packet(
 /// EBADQUERY.
 fn serialize_send_record(
     rec: &dns_record::ares_dns_record_t,
-) -> Result<Vec<u8>, crate::ffi::ares_status_t> {
+) -> Result<crate::mem::Vec<u8>, crate::ffi::ares_status_t> {
     match crate::core::dns_record::write_record(rec) {
         Ok(buf) => Ok(buf),
         Err(e) => Err(if e.code() == ARES_EBADRESP {
@@ -518,16 +618,18 @@ fn serialize_send_record(
 /// Cache key from the first question; the name has no trailing dot (matches the cache writer).
 fn record_cache_key(rec: &dns_record::ares_dns_record_t) -> Option<CacheKey> {
     let (name, qtype, qclass) = rec.query_at(0)?;
-    let name = name.to_string_lossy();
+    // `to_string_lossy` allocates through std when the name is not UTF-8.
+    // The cache is optional, so skip it rather than allocating infallibly.
+    let name = name.to_str().ok()?;
     let flags = rec.flags();
-    Some(CacheKey::new(
-        &name,
+    CacheKey::new(
+        name,
         qtype,
         qclass,
         rec.opcode(),
         flags & dns_record::ARES_FLAG_RD != 0,
         flags & dns_record::ARES_FLAG_CD != 0,
-    ))
+    ).ok()
 }
 
 /// Shared ares_send/ares_send_dnsrec path: preflight, cache probe, non-zero qid
@@ -537,7 +639,7 @@ fn send_record<F>(
     rec: &dns_record::ares_dns_record_t,
     qid: *mut libc::c_ushort,
     on_reply: F,
-) -> Result<Option<Vec<u8>>, crate::ffi::ares_status_t>
+) -> Result<Option<crate::mem::ByteBuf>, crate::ffi::ares_status_t>
 where
     F: FnOnce(Result<Delivery, c_int>, Option<CacheKey>) + 'static,
 {
@@ -546,7 +648,14 @@ where
     }
     let cache_key = record_cache_key(rec);
     if let Some(key) = cache_key.as_ref() {
-        let cached = channeldata.state.borrow().shared.cache.borrow_mut().get(key, Instant::now());
+        let cached = channeldata
+            .state
+            .borrow()
+            .shared
+            .cache
+            .borrow_mut()
+            .get(key, Instant::now())
+            .map_err(|e| e.code())?;
         if let Some(buf) = cached {
             return Ok(Some(buf));
         }
@@ -574,7 +683,7 @@ where
     if !qid.is_null() {
         unsafe { *qid = payload.qid(); }
     }
-    let client = channeldata.state.borrow().derive();
+    let client = channeldata.state.borrow().derive().map_err(|e| e.code())?;
     // ares_send / ares_send_dnsrec: transmit the caller's bytes unchanged (no
     // synthesized OPT/COOKIE); a caller-supplied OPT is preserved because it is
     // already part of the serialized record.
@@ -619,9 +728,8 @@ fn send_dnsrec_record(
         Ok(Some(buf)) => {
             // Cache hit (synchronous): parse the stored reply and deliver it;
             // *qid is deliberately left untouched (upstream behavior).
-            match crate::core::dns_record::parse_record(&buf, 0) {
-                Ok(cached) => {
-                    let dnsrec = Box::into_raw(Box::new(cached));
+            match crate::core::dns_record::parse_record(&buf, 0).and_then(dns_record::record_into_raw) {
+                Ok(dnsrec) => {
                     unsafe { callback(arg, ARES_SUCCESS, 0, dnsrec) };
                     unsafe { crate::ffi::dns_record::ares_dns_record_destroy(dnsrec) };
                     ARES_SUCCESS

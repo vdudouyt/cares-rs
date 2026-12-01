@@ -4,21 +4,22 @@
 //! ends. Because a shared socket only ever carries this channel's queries, a
 //! per-socket inbox keyed by qid can never see a clash.
 
-use std::collections::HashSet;
-use std::rc::Rc;
-
-use bytes::BytesMut;
+use crate::mem::{ByteBuf, HashSet, Rc};
 
 use crate::core::async_client::ChannelShared;
-use rand::Rng;
 
 /// Random draws before falling back to a linear scan for a free id.
 const RANDOM_TRIES: usize = 64;
 
 /// The channel's in-flight transaction ids.
-#[derive(Default)]
 pub(crate) struct QidRegistry {
     in_flight: HashSet<u16>,
+}
+
+impl Default for QidRegistry {
+    fn default() -> Self {
+        Self { in_flight: crate::mem::hash_set() }
+    }
 }
 
 impl QidRegistry {
@@ -28,11 +29,11 @@ impl QidRegistry {
         self.in_flight.len()
     }
 
-    /// A fresh id not in flight; `None` only when all 65536 are taken.
-    fn pick(&self) -> Option<u16> {
-        let mut rng = rand::thread_rng();
+    /// A fresh id not in flight; `None` when all 65536 are taken or the set
+    /// cannot grow.
+    fn pick(&self, shared: &ChannelShared) -> Option<u16> {
         for _ in 0..RANDOM_TRIES {
-            let id = rng.r#gen::<u16>();
+            let id = shared.next_u16();
             if !self.in_flight.contains(&id) {
                 return Some(id);
             }
@@ -48,12 +49,13 @@ pub(crate) struct QidLease {
 }
 
 impl QidLease {
-    /// Reserve a fresh id; `None` if every id is in flight.
-    pub(crate) fn reserve(shared: &Rc<ChannelShared>) -> Option<Self> {
+    /// Reserve a fresh id; an error when every id is in flight or the set
+    /// cannot grow.
+    pub(crate) fn reserve(shared: &Rc<ChannelShared>) -> Result<Self, crate::mem::NoMemory> {
         let mut reg = shared.qids.borrow_mut();
-        let id = reg.pick()?;
-        reg.in_flight.insert(id);
-        Some(QidLease { id, shared: shared.clone() })
+        let id = reg.pick(shared).ok_or(crate::mem::NoMemory)?;
+        reg.in_flight.insert(id)?;
+        Ok(QidLease { id, shared: shared.clone() })
     }
 
     pub(crate) fn id(&self) -> u16 {
@@ -70,7 +72,7 @@ impl Drop for QidLease {
 /// A query packet stamped with its reserved id; the id stays reserved for as
 /// long as this (or the request that consumes it) lives.
 pub(crate) struct ReservedQuery {
-    pub payload: BytesMut,
+    pub payload: ByteBuf,
     pub lease: QidLease,
 }
 
@@ -87,7 +89,7 @@ mod tests {
 
     #[test]
     fn concurrent_leases_are_distinct_and_released_on_drop() {
-        let sh = ChannelShared::new();
+        let sh = ChannelShared::new().unwrap();
         let a = QidLease::reserve(&sh).unwrap();
         let b = QidLease::reserve(&sh).unwrap();
         assert_ne!(a.id(), b.id());
@@ -103,9 +105,9 @@ mod tests {
     // unsafe code: native runs cover it in milliseconds.
     #[cfg_attr(miri, ignore)]
     fn exhaustion_returns_none_and_a_release_makes_room() {
-        let sh = ChannelShared::new();
-        sh.qids.borrow_mut().in_flight.extend(0..=u16::MAX);
-        assert!(QidLease::reserve(&sh).is_none());
+        let sh = ChannelShared::new().unwrap();
+        sh.qids.borrow_mut().in_flight.extend(0..=u16::MAX).unwrap();
+        assert!(QidLease::reserve(&sh).is_err());
         sh.qids.borrow_mut().in_flight.remove(&4242);
         let lease = QidLease::reserve(&sh).unwrap();
         assert_eq!(lease.id(), 4242, "the scan finds the only free id");

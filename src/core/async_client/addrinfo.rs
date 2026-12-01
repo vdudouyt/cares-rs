@@ -38,20 +38,24 @@ impl AsyncClient {
                 AddressFamily::Any => true,
             };
             if matches {
-                return Ok(self.finalize_hostent(Hostent::new(hostname, vec![ip])));
+                return Ok(self.finalize_hostent(Hostent::new(&hostname, crate::mem::vec_from_array([ip])?)?));
             }
         }
 
         // Resolver order (`lookup` from resolv.conf, default "fb"): 'f' = hosts
         // file, 'b' = DNS; unknown chars ignored (upstream next_lookup).
-        let order: Vec<char> = self.lookups.chars().collect();
+        let order: Vec<char> = crate::mem::collect_vec(self.lookups.chars())?;
         let mut last_error: AresError = ARES_ECONNREFUSED.into();
-        for ch in order {
+        for ch in order.into_iter() {
             match ch {
                 'f' => {
-                    if let Some(lookup) = self.hostsfile().lookup(&hostname, filter) {
+                    let hosts_lookup = match self.hostsfile() {
+                        Some(hosts) => hosts.lookup(&hostname, filter)?,
+                        None => None,
+                    };
+                    if let Some(lookup) = hosts_lookup {
                         if !lookup.addrs.is_empty() {
-                            return Ok(self.finalize_hostent(Hostent::from_lookup(lookup)));
+                            return Ok(self.finalize_hostent(Hostent::from_lookup(lookup)?));
                         }
                     }
 
@@ -59,11 +63,11 @@ impl AsyncClient {
                     // upstream file lookup).
                     if is_localhost(&hostname) {
                         let addrs = match filter {
-                            AddressFamily::Ipv4 => vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                            AddressFamily::Ipv6 => vec![IpAddr::V6(Ipv6Addr::LOCALHOST)],
-                            AddressFamily::Any => vec![IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                            AddressFamily::Ipv4 => crate::mem::vec_from_array([IpAddr::V4(Ipv4Addr::LOCALHOST)])?,
+                            AddressFamily::Ipv6 => crate::mem::vec_from_array([IpAddr::V6(Ipv6Addr::LOCALHOST)])?,
+                            AddressFamily::Any => crate::mem::vec_from_array([IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::LOCALHOST)])?,
                         };
-                        return Ok(self.finalize_hostent(Hostent::new(hostname, addrs)));
+                        return Ok(self.finalize_hostent(Hostent::new(&hostname, addrs)?));
                     }
                 }
                 'b' => {
@@ -78,7 +82,7 @@ impl AsyncClient {
                         self.flags & ARES_FLAG_NOALIASES != 0,
                     ) {
                         Ok(Some(alias)) => (alias, true),
-                        Ok(None) => (hostname.clone(), false),
+                        Ok(None) => (hostname.clone_in(crate::mem::allocator())?, false),
                         Err(status) => return Err(status.into()),
                     };
 
@@ -96,11 +100,11 @@ impl AsyncClient {
                         0,
                         self.recursion_desired(),
                         false,
-                    );
-                    let cached = self.shared.cache.borrow_mut().get(&cache_key, Instant::now());
+                    )?;
+                    let cached = self.shared.cache.borrow_mut().get(&cache_key, Instant::now())?;
                     if let Some(cached) = cached {
                         if let Ok(rrs) = addr_reply(&cached, cache_rtype, ReplyRequire::Items) {
-                            return Ok(self.finalize_hostent(Hostent::from_parsed(rrs, cache_family)));
+                            return Ok(self.finalize_hostent(Hostent::from_parsed(rrs, cache_family)?));
                         }
                     }
 
@@ -108,21 +112,27 @@ impl AsyncClient {
                     // (unlike ares_search) so query/cache/store keys match.
                     let dots = resolved.chars().filter(|&c| c == '.').count() as u32;
                     let no_search = alias_found || self.flags & ARES_FLAG_NOSEARCH != 0;
-                    let names: Vec<String> = if !no_search && dots < self.config.options.ndots && !self.config.search.is_empty() {
-                        let mut v: Vec<String> = self.config.search.iter().map(|d| format!("{resolved}.{d}")).collect();
-                        v.push(resolved.clone());
-                        v
+                    let names = if !no_search && dots < self.config.options.ndots && !self.config.search.is_empty() {
+                        let mut names = crate::mem::empty_vec();
+                        for domain in &self.config.search {
+                            let mut name = resolved.clone_in(crate::mem::allocator())?;
+                            name.push_str(".")?;
+                            name.push_str(domain)?;
+                            names.push(name)?;
+                        }
+                        names.push(resolved.clone_in(crate::mem::allocator())?)?;
+                        names
                     } else {
-                        vec![resolved.clone()]
+                        crate::mem::vec_from_array([resolved.clone_in(crate::mem::allocator())?])?
                     };
                     // AF_UNSPEC queries A+AAAA in parallel via the shared core;
                     // the Hostent holds one family, preferring IPv6.
-                    let rtypes: Vec<u16> = match family {
-                        AF_INET => vec![RTYPE_A],
-                        AF_INET6 => vec![RTYPE_AAAA],
-                        _ => vec![RTYPE_A, RTYPE_AAAA],
+                    let rtypes = match family {
+                        AF_INET => crate::mem::vec_from_array([RTYPE_A])?,
+                        AF_INET6 => crate::mem::vec_from_array([RTYPE_AAAA])?,
+                        _ => crate::mem::vec_from_array([RTYPE_A, RTYPE_AAAA])?,
                     };
-                    let lookup = self.resolve_addrinfo(&names, &rtypes).await;
+                    let lookup = self.resolve_addrinfo(&names, &rtypes).await?;
                     timeouts.set(lookup.timeouts);
                     if lookup.replies.is_empty() {
                         last_error = lookup.status;
@@ -136,9 +146,10 @@ impl AsyncClient {
                     let hfamily = if reply.rtype == RTYPE_AAAA { AF_INET6 } else { AF_INET };
 
                     if self.shared.cache.borrow().enabled() {
-                        let mut store = vec![lookup.name.clone()];
+                        let mut store = crate::mem::empty_vec();
+                        store.push(lookup.name.clone_in(crate::mem::allocator())?)?;
                         if resolved != lookup.name {
-                            store.push(resolved.clone());
+                            store.push(resolved.clone_in(crate::mem::allocator())?)?;
                         }
                         let ttl = reply.rrs.items.iter().map(|r| r.ttl).min().unwrap_or(0);
                         let template = CacheKey::new(
@@ -148,11 +159,11 @@ impl AsyncClient {
                             0,
                             self.recursion_desired(),
                             false,
-                        );
-                        self.shared.cache.borrow_mut().store_names(store, &template, ttl, &reply.buf, Instant::now());
+                        )?;
+                        self.shared.cache.borrow_mut().store_names(store, &template, ttl, &reply.buf, Instant::now())?;
                     }
                     let rrs = reply.rrs;
-                    return Ok(self.finalize_hostent(Hostent::from_parsed(rrs, hfamily)));
+                    return Ok(self.finalize_hostent(Hostent::from_parsed(rrs, hfamily)?));
                 }
                 _ => {}
             }
@@ -168,16 +179,16 @@ impl AsyncClient {
     /// Query `name` for each family concurrently on the shared mailbox (replies
     /// self-demux by fd). An A answer with real records sets `cancelled` so the AAAA
     /// sibling stops retrying; IPv6 success does NOT cancel A.
-    async fn query_families(&self, name: &str, rtypes: &[u16]) -> Vec<QueryOutcome> {
+    async fn query_families(&self, name: &str, rtypes: &[u16]) -> Result<Vec<QueryOutcome>, AresError> {
         let rd = self.recursion_desired();
         let a_idx = rtypes.iter().position(|&rt| rt == RTYPE_A);
         // Shared by both families: an A answer cancels the AAAA sibling's retries.
         let cancelled = Cell::new(false);
-        let mut results: Vec<Option<QueryOutcome>> = (0..rtypes.len()).map(|_| None).collect();
+        let mut results: Vec<Option<QueryOutcome>> = crate::mem::collect_vec((0..rtypes.len()).map(|_| None))?;
 
         let cancelled = &cancelled;
         let sub = |i: usize| {
-            let payload = dns_query_payload(name, u32::from(rtypes[i]), u32::from(ARES_CLASS_IN), rd)
+            let payload = dns_query_payload(name, u32::from(rtypes[i]), u32::from(ARES_CLASS_IN), rd, self.shared.next_u16())
                 .and_then(|p| self.with_edns(p))
                 .and_then(|p| self.reserve(p));
             async move {
@@ -210,27 +221,27 @@ impl AsyncClient {
                 }
             }
         }
-        results.into_iter().flatten().collect()
+        crate::mem::collect_vec(results.into_iter().flatten()).map_err(AresError::from)
     }
 
     /// Shared address-resolution DNS phase for `gethostbyname`/`getaddrinfo`: try
     /// each candidate name, querying its families. A name succeeds if any family
     /// yields records.
-    async fn resolve_addrinfo(&self, names: &[String], rtypes: &[u16]) -> AddrLookup {
+    async fn resolve_addrinfo(&self, names: &[String], rtypes: &[u16]) -> Result<AddrLookup, AresError> {
         let mut timeouts: c_int = 0;
         let mut last_error: AresError = ARES_ENODATA.into();
         let mut had_nodata = false;
 
         for (i, name) in names.iter().enumerate() {
-            let results = self.query_families(name, rtypes).await;
+            let results = self.query_families(name, rtypes).await?;
 
-            let mut replies: Vec<FamilyReply> = Vec::new();
+            let mut replies: Vec<FamilyReply> = crate::mem::empty_vec();
             for (&rtype, (result, io_timeouts)) in rtypes.iter().zip(results) {
                 match result {
                     Ok(buf) => match addr_reply(&buf, rtype, ReplyRequire::Items) {
                         Ok(rrs) => {
                             timeouts += io_timeouts;
-                            replies.push(FamilyReply { rtype, buf, rrs });
+                            replies.push(FamilyReply { rtype, buf, rrs })?;
                         }
                         Err(e) => {
                             if e.code() == ARES_ENODATA {
@@ -249,7 +260,7 @@ impl AsyncClient {
             }
 
             if !replies.is_empty() {
-                return AddrLookup { name: name.clone(), replies, status: ARES_SUCCESS.into(), timeouts };
+                return Ok(AddrLookup { name: name.clone_in(crate::mem::allocator())?, replies, status: ARES_SUCCESS.into(), timeouts });
             }
 
             // Advance while the aggregate code is retryable.
@@ -267,8 +278,11 @@ impl AsyncClient {
         // Finalize: NXDOMAIN after an earlier empty answer reports as ENODATA.
         let code = last_error.code();
         let status = if had_nodata && code == ARES_ENOTFOUND { ARES_ENODATA } else { code };
-        let name = names.last().cloned().unwrap_or_default();
-        AddrLookup { name, replies: Vec::new(), status: status.into(), timeouts }
+        let name = match names.last() {
+            Some(name) => name.clone_in(crate::mem::allocator())?,
+            None => crate::mem::string(),
+        };
+        Ok(AddrLookup { name, replies: crate::mem::empty_vec(), status: status.into(), timeouts })
     }
 
     /// ares_getaddrinfo: preflight, then the configured lookup order (hosts `f` /
@@ -282,15 +296,34 @@ impl AsyncClient {
         socktype: c_int,
         protocol: c_int,
     ) -> AddrInfoOut {
+        let timeouts = Cell::new(0);
+        match self
+            .getaddrinfo_inner(hostname_raw, ai_family, ai_flags, socktype, protocol, &timeouts)
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => fail(err.code(), timeouts.get()),
+        }
+    }
+
+    async fn getaddrinfo_inner(
+        &self,
+        hostname_raw: String,
+        ai_family: c_int,
+        ai_flags: c_int,
+        socktype: c_int,
+        protocol: c_int,
+        timeouts: &Cell<c_int>,
+    ) -> Result<AddrInfoOut, AresError> {
         // The raw name keeps its trailing dot for the SearchPlan; checks and the
         // delivered canonical name use the stripped form.
         let hostname = hostname_raw.strip_suffix('.').unwrap_or(&hostname_raw);
 
         if !matches!(ai_family, libc::AF_INET | libc::AF_INET6 | libc::AF_UNSPEC) {
-            return fail(ARES_ENOTIMP, 0);
+            return Ok(fail(ARES_ENOTIMP, 0));
         }
         if hostname.is_empty() || is_onion_domain(hostname) {
-            return fail(ARES_ENOTFOUND, 0);
+            return Ok(fail(ARES_ENOTFOUND, 0));
         }
 
         let can_name = ai_flags & crate::ffi::ARES_AI_CANONNAME != 0;
@@ -307,82 +340,79 @@ impl AsyncClient {
             };
             if matches {
                 let cnames = if can_name {
-                    vec![CnameEntry {
+                    crate::mem::vec_from_array([CnameEntry {
                         ttl: 0,
                         alias: None,
-                        name: CString::new(hostname).ok(),
-                    }]
+                        name: CString::new(hostname.as_bytes()).ok(),
+                    }])?
                 } else {
-                    Vec::new()
+                    crate::mem::empty_vec()
                 };
-                return AddrInfoOut::success(
-                    hostname.to_string(),
-                    vec![AddrRecord { ip, ttl: 0 }],
+                return Ok(AddrInfoOut::success(
+                    crate::mem::string_from(hostname)?,
+                    crate::mem::vec_from_array([AddrRecord { ip, ttl: 0 }])?,
                     cnames,
                     socktype,
                     protocol,
                     0,
-                );
+                ));
             }
-            return fail(ARES_ENOTFOUND, 0);
+            return Ok(fail(ARES_ENOTFOUND, 0));
         }
 
         let family_filter = AddressFamily::from_af(ai_family).unwrap_or(AddressFamily::Any);
-        let order: Vec<char> = self.lookups.chars().collect();
+        let order: Vec<char> = crate::mem::collect_vec(self.lookups.chars())?;
         let mut last_error: AresError = ARES_ECONNREFUSED.into();
-        let mut timeouts: c_int = 0;
 
-        for ch in order {
+        for ch in order.into_iter() {
             match ch {
                 'f' => {
                     // Hosts file, honouring ARES_AI_ENVHOSTS when requested.
-                    if let Some(lookup) = self.hosts_lookup(hostname, family_filter, env_hosts) {
+                    if let Some(lookup) = self.hosts_lookup(hostname, family_filter, env_hosts)? {
                         if !lookup.addrs.is_empty() {
-                            let mut records: Vec<AddrRecord> = lookup
-                                .addrs
-                                .iter()
-                                .map(|&ip| AddrRecord { ip, ttl: 0 })
-                                .collect();
+                            let mut records: Vec<AddrRecord> = crate::mem::collect_vec(
+                                lookup.addrs.iter().map(|&ip| AddrRecord { ip, ttl: 0 }),
+                            )?;
                             // Upstream merges the loopback fallback for localhost
                             // even when the hosts entry covered only one family.
                             if is_localhost(hostname) {
-                                merge_loopback(&mut records, family_filter);
+                                merge_loopback(&mut records, family_filter)?;
                             }
                             if !no_sort {
                                 sort_addrinfo(&mut records);
                             }
                             let cnames = if can_name {
-                                hosts_cnames(&lookup)
+                                hosts_cnames(&lookup)?
                             } else {
-                                Vec::new()
+                                crate::mem::empty_vec()
                             };
-                            return AddrInfoOut::success(
-                                hostname.to_string(),
+                            return Ok(AddrInfoOut::success(
+                                crate::mem::string_from(hostname)?,
                                 records,
                                 cnames,
                                 socktype,
                                 protocol,
                                 0,
-                            );
+                            ));
                         }
                     }
 
                     // RFC 6761 loopback fallback (also the whole answer when no
                     // hosts entry exists).
                     if is_localhost(hostname) {
-                        let mut records: Vec<AddrRecord> = Vec::new();
-                        merge_loopback(&mut records, family_filter);
+                        let mut records: Vec<AddrRecord> = crate::mem::empty_vec();
+                        merge_loopback(&mut records, family_filter)?;
                         if !no_sort {
                             sort_addrinfo(&mut records);
                         }
-                        return AddrInfoOut::success(
-                            hostname.to_string(),
+                        return Ok(AddrInfoOut::success(
+                            crate::mem::string_from(hostname)?,
                             records,
-                            Vec::new(),
+                            crate::mem::empty_vec(),
                             socktype,
                             protocol,
                             0,
-                        );
+                        ));
                     }
                 }
                 'b' => {
@@ -394,16 +424,16 @@ impl AsyncClient {
                         continue;
                     }
 
-                    let rtypes: Vec<u16> = match ai_family {
-                        libc::AF_INET => vec![RTYPE_A],
-                        libc::AF_INET6 => vec![RTYPE_AAAA],
-                        _ => vec![RTYPE_A, RTYPE_AAAA],
+                    let rtypes = match ai_family {
+                        libc::AF_INET => crate::mem::vec_from_array([RTYPE_A])?,
+                        libc::AF_INET6 => crate::mem::vec_from_array([RTYPE_AAAA])?,
+                        _ => crate::mem::vec_from_array([RTYPE_A, RTYPE_AAAA])?,
                     };
                     let no_aliases = self.flags & ARES_FLAG_NOALIASES != 0;
                     let (search_name, alias_found) = match hostaliases_lookup(&hostname_raw, no_aliases) {
                         Ok(Some(alias)) => (alias, true),
-                        Ok(None) => (hostname_raw.clone(), false),
-                        Err(status) => return fail(status, 0),
+                        Ok(None) => (hostname_raw.clone_in(crate::mem::allocator())?, false),
+                        Err(status) => return Ok(fail(status, timeouts.get())),
                     };
                     let no_search = alias_found || self.flags & ARES_FLAG_NOSEARCH != 0;
                     let names = SearchPlan::for_search(
@@ -411,35 +441,33 @@ impl AsyncClient {
                         self.config.options.ndots,
                         &self.config.search,
                         no_search,
-                    )
-                    .into_names();
-                    let lookup = self.resolve_addrinfo(&names, &rtypes).await;
-                    timeouts = lookup.timeouts;
+                    )?
+                    .into_names()?;
+                    let lookup = self.resolve_addrinfo(&names, &rtypes).await?;
+                    timeouts.set(lookup.timeouts);
                     if lookup.replies.is_empty() {
                         last_error = lookup.status;
                         continue;
                     }
-                    let mut cnames: Vec<CnameEntry> = Vec::new();
-                    let mut records: Vec<AddrRecord> = Vec::new();
-                    for reply in lookup.replies {
-                        records.extend(reply.rrs.items);
-                        cnames.extend(reply.rrs.cnames);
+                    let mut cnames: Vec<CnameEntry> = crate::mem::empty_vec();
+                    let mut records: Vec<AddrRecord> = crate::mem::empty_vec();
+                    for reply in lookup.replies.into_iter() {
+                        records.extend(reply.rrs.items)?;
+                        cnames.extend(reply.rrs.cnames)?;
                     }
-                    let name = cnames
-                        .iter()
-                        .rev()
-                        .find_map(|c| c.name.clone())
-                        .map(|c| c.to_string_lossy().into_owned())
-                        .unwrap_or(lookup.name);
+                    let name = match cnames.iter().rev().find_map(|c| c.name.as_ref()) {
+                        Some(c) => crate::mem::string_from_utf8_lossy(c.as_bytes())?,
+                        None => lookup.name,
+                    };
                     if !no_sort {
                         sort_addrinfo(&mut records);
                     }
-                    return AddrInfoOut::success(name, records, cnames, socktype, protocol, lookup.timeouts);
+                    return Ok(AddrInfoOut::success(name, records, cnames, socktype, protocol, lookup.timeouts));
                 }
                 _ => {}
             }
         }
-        fail(last_error.code(), timeouts)
+        Ok(fail(last_error.code(), timeouts.get()))
     }
 }
 
@@ -447,7 +475,7 @@ impl AsyncClient {
 /// the gethostbyname query cache), and parsed address records.
 struct FamilyReply {
     rtype: u16,
-    buf: Vec<u8>,
+    buf: crate::mem::ByteBuf,
     rrs: ParsedRRs<AddrRecord>,
 }
 
@@ -473,7 +501,7 @@ pub(crate) struct AddrInfoOut {
 }
 
 impl AddrInfoOut {
-    fn success(
+    pub(crate) fn success(
         name: String,
         records: Vec<AddrRecord>,
         cnames: Vec<CnameEntry>,
@@ -495,9 +523,9 @@ impl AddrInfoOut {
 
 fn fail(status: c_int, timeouts: c_int) -> AddrInfoOut {
     AddrInfoOut {
-        name: String::new(),
-        records: Vec::new(),
-        cnames: Vec::new(),
+        name: String::new_in(crate::mem::allocator()),
+        records: Vec::new_in(crate::mem::allocator()),
+        cnames: Vec::new_in(crate::mem::allocator()),
         socktype: 0,
         protocol: 0,
         status: status.into(),
@@ -507,33 +535,39 @@ fn fail(status: c_int, timeouts: c_int) -> AddrInfoOut {
 
 /// Add RFC 6761 loopback addresses for any requested family the hosts entry did
 /// not provide. IPv6 before IPv4, matching upstream.
-fn merge_loopback(records: &mut Vec<AddrRecord>, filter: AddressFamily) {
+fn merge_loopback(records: &mut Vec<AddrRecord>, filter: AddressFamily) -> Result<(), AresError> {
     let has_v4 = records.iter().any(|r| r.ip.is_ipv4());
     let has_v6 = records.iter().any(|r| r.ip.is_ipv6());
     if matches!(filter, AddressFamily::Any | AddressFamily::Ipv6) && !has_v6 {
-        records.push(AddrRecord { ip: IpAddr::V6(Ipv6Addr::LOCALHOST), ttl: 0 });
+        records.push(AddrRecord { ip: IpAddr::V6(Ipv6Addr::LOCALHOST), ttl: 0 })?;
     }
     if matches!(filter, AddressFamily::Any | AddressFamily::Ipv4) && !has_v4 {
-        records.push(AddrRecord { ip: IpAddr::V4(Ipv4Addr::LOCALHOST), ttl: 0 });
+        records.push(AddrRecord { ip: IpAddr::V4(Ipv4Addr::LOCALHOST), ttl: 0 })?;
     }
+    Ok(())
 }
 
 /// Hosts-file CNAME chain: each alias points at the entry's primary host; with
 /// no aliases, a single alias-less entry names the primary.
-fn hosts_cnames(lookup: &HostLookup) -> Vec<CnameEntry> {
-    let primary = CString::new(lookup.canonical.as_str()).ok();
+fn hosts_cnames(lookup: &HostLookup) -> Result<Vec<CnameEntry>, AresError> {
+    let primary = CString::new(lookup.canonical.as_bytes()).ok();
     if lookup.aliases.is_empty() {
-        return vec![CnameEntry { ttl: 0, alias: None, name: primary }];
+        return crate::mem::vec_from_array([CnameEntry { ttl: 0, alias: None, name: primary }])
+            .map_err(AresError::from);
     }
-    lookup
-        .aliases
-        .iter()
-        .map(|alias| CnameEntry {
+    let mut out = crate::mem::empty_vec();
+    for alias in &lookup.aliases {
+        let name = match primary.as_ref() {
+            Some(primary) => Some(primary.try_clone()?),
+            None => None,
+        };
+        out.push(CnameEntry {
             ttl: 0,
-            alias: CString::new(alias.as_str()).ok(),
-            name: primary.clone(),
-        })
-        .collect()
+            alias: CString::new(alias.as_bytes()).ok(),
+            name,
+        })?;
+    }
+    Ok(out)
 }
 
 /// HOSTALIASES for single-label names: `Ok(Some)` means use exactly that target
@@ -543,20 +577,20 @@ pub(super) fn hostaliases_lookup(hostname: &str, no_aliases: bool) -> Result<Opt
     if no_aliases || hostname.contains('.') {
         return Ok(None);
     }
-    let Ok(aliases_path) = std::env::var("HOSTALIASES") else {
+    let Ok(Some(aliases_path)) = fallible_collections2::env::var_in("HOSTALIASES", crate::mem::allocator()) else {
         return Ok(None);
     };
-    match std::fs::read_to_string(&aliases_path) {
+    match fallible_collections2::fs::read_to_string_in(&aliases_path, crate::mem::allocator()) {
         Ok(content) => {
             for line in content.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
+                let parts: Vec<&str> = crate::mem::collect_vec(line.split_whitespace()).map_err(|_| ARES_ENOMEM)?;
                 if parts.len() >= 2 && parts[0].eq_ignore_ascii_case(hostname) {
-                    return Ok(Some(parts[1].to_string()));
+                    return Ok(Some(crate::mem::string_from(parts[1]).map_err(|_| ARES_ENOMEM)?));
                 }
             }
             Ok(None)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(ARES_EFILE),
+        Err(fallible_collections2::fs::Error::Os(e)) if e == libc::EACCES => Err(ARES_EFILE),
         Err(_) => Ok(None),
     }
 }

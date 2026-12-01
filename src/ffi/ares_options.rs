@@ -10,6 +10,7 @@ use crate::core::async_client::DecodedOptions;
 use crate::ffi::channel::ChannelData;
 use crate::ffi::channel::channel_access;
 use crate::ares_socket_t;
+use crate::mem::Vec;
 
 /// Upstream's private sortlist pattern (address + prefix length), mirrored
 /// exactly because `ares_save_options` exposes its layout.
@@ -95,7 +96,7 @@ impl Default for ares_options {
 
 /// Decode `ARES_OPT_SORTLIST` patterns; invalid families/masks are rejected.
 fn decode_sortlist(patterns: &[apattern]) -> Result<Vec<(IpAddr, u8)>, c_int> {
-    let mut out = Vec::with_capacity(patterns.len());
+    let mut out = Vec::with_capacity_in(patterns.len(), crate::mem::allocator()).map_err(|_| ARES_ENOMEM)?;
     for pattern in patterns {
         let (ip, max) = match pattern.addr.family {
             libc::AF_INET => {
@@ -111,7 +112,7 @@ fn decode_sortlist(patterns: &[apattern]) -> Result<Vec<(IpAddr, u8)>, c_int> {
         if pattern.mask > max {
             return Err(ARES_EBADSTR);
         }
-        out.push((ip, pattern.mask));
+        out.push((ip, pattern.mask)).map_err(|_| ARES_ENOMEM)?;
     }
     Ok(out)
 }
@@ -158,6 +159,8 @@ pub const ARES_FLAG_DNS0x20: c_int = 1 << 10;
 /// `out_channel` must be non-null; `options` must be NULL or a valid `ares_options` consistent with `optmask`.
 #[no_mangle]
 pub unsafe extern "C" fn ares_init_options(out_channel: *mut Channel, options: *const ares_options, optmask: c_int) -> c_int {
+    if out_channel.is_null() { return ARES_ENODATA; }
+    unsafe { *out_channel = std::ptr::null_mut() };
     // Upstream allows NULL options only when optmask == 0; otherwise ARES_ENODATA.
     if options.is_null() && optmask != 0 {
         return ARES_ENODATA;
@@ -173,10 +176,13 @@ pub unsafe extern "C" fn ares_init_options(out_channel: *mut Channel, options: *
     };
     match init_options_from(optmask, options, options_supplied) {
         Ok(channeldata) => {
-            let channel = Box::into_raw(Box::new(channeldata));
+            let channel = match crate::mem::new_raw(channeldata) {
+                Ok(ptr) => ptr,
+                Err(_) => return ARES_ENOMEM,
+            };
             let event_mode = unsafe { (*channel).event_mode.get() };
             if event_mode && !crate::ffi::event_thread::start(channel) {
-                drop(unsafe { Box::from_raw(channel) });
+                unsafe { crate::mem::drop_box(channel) };
                 return crate::ffi::error::ARES_ESERVFAIL;
             }
             unsafe { *out_channel = channel };
@@ -231,45 +237,48 @@ fn init_options_from(
             && !options.servers.is_null()
             && options.nservers > 0
         {
-            unsafe { std::slice::from_raw_parts(options.servers, options.nservers as usize) }
-                .iter()
-                .map(|server| Ipv4Addr::from(u32::from_be(server.s_addr)))
-                .collect()
+            crate::mem::collect_vec(
+                unsafe { std::slice::from_raw_parts(options.servers, options.nservers as usize) }
+                    .iter()
+                    .map(|server| Ipv4Addr::from(u32::from_be(server.s_addr))),
+            ).map_err(|_| ARES_ENOMEM)?
         } else {
             // Upstream treats `nservers <= 0` as "not supplied".
-            Vec::new()
+            Vec::new_in(crate::mem::allocator())
         },
         domains: if optmask & ARES_OPT_DOMAINS != 0 && !options.domains.is_null() {
             if options.ndomains > 0 {
                 let domains =
                     unsafe { std::slice::from_raw_parts(options.domains, options.ndomains as usize) };
-                Some(
-                    domains
-                        .iter()
-                        .map(|&p| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-                        .collect(),
-                )
+                let mut out = crate::mem::empty_vec();
+                for &p in domains {
+                    out.push(
+                        crate::mem::string_from_utf8_lossy(unsafe { CStr::from_ptr(p) }.to_bytes())
+                            .map_err(|_| ARES_ENOMEM)?,
+                    ).map_err(|_| ARES_ENOMEM)?;
+                }
+                Some(out)
             } else {
                 // `ndomains <= 0` is "not supplied"; never build a slice from
                 // a negative or huge length.
-                Some(Vec::new())
+                Some(Vec::new_in(crate::mem::allocator()))
             }
         } else {
             None
         },
         lookups: if optmask & ARES_OPT_LOOKUPS != 0 && !options.lookups.is_null() {
-            Some(unsafe { CStr::from_ptr(options.lookups) }.to_string_lossy().into_owned())
+            Some(crate::mem::string_from_utf8_lossy(unsafe { CStr::from_ptr(options.lookups) }.to_bytes()).map_err(|_| ARES_ENOMEM)?)
         } else {
             None
         },
         sortlist: decoded_sortlist,
         resolvconf_path: if optmask & ARES_OPT_RESOLVCONF != 0 && !options.resolvconf_path.is_null() {
-            Some(unsafe { CStr::from_ptr(options.resolvconf_path) }.to_string_lossy().into_owned())
+            Some(crate::mem::string_from_utf8_lossy(unsafe { CStr::from_ptr(options.resolvconf_path) }.to_bytes()).map_err(|_| ARES_ENOMEM)?)
         } else {
             None
         },
         hosts_path: if optmask & ARES_OPT_HOSTS_FILE != 0 && !options.hosts_path.is_null() {
-            Some(unsafe { CStr::from_ptr(options.hosts_path) }.to_string_lossy().into_owned())
+            Some(crate::mem::string_from_utf8_lossy(unsafe { CStr::from_ptr(options.hosts_path) }.to_bytes()).map_err(|_| ARES_ENOMEM)?)
         } else {
             None
         },
@@ -300,16 +309,19 @@ fn init_options_from(
     };
 
     let resolvconf = if optmask & ARES_OPT_RESOLVCONF != 0 {
-        decoded.resolvconf_path.clone()
+        decoded.resolvconf_path.as_ref()
+            .map(|s| s.clone_in(crate::mem::allocator()))
+            .transpose()
+            .map_err(|_| ARES_ENOMEM)?
     } else {
         None
     };
-    let channeldata = ChannelData::new_unfinalized(resolvconf.as_deref());
+    let channeldata = ChannelData::new_unfinalized(resolvconf.as_deref()).map_err(|e| e.code())?;
     channeldata.event_mode.set(optmask & ARES_OPT_EVENT_THREAD != 0);
     if channeldata.event_mode.get() {
         channeldata.evsys.set(options.evsys);
     }
-    channeldata.state.borrow_mut().apply_options(optmask, decoded);
+    channeldata.state.borrow_mut().apply_options(optmask, decoded).map_err(|e| e.code())?;
     // Upstream `init_by_defaults`: with ARES_FLAG_NO_DFLT_SVR and no nameserver
     // configured there is nothing to resolve with, so initialization fails
     // rather than handing back a channel that can only return ENOSERVER.
@@ -320,17 +332,17 @@ fn init_options_from(
             return Err(ARES_ENOSERVER);
         }
     }
-    install_socket_options(&channeldata, optmask, options);
+    install_socket_options(&channeldata, optmask, options)?;
     Ok(channeldata)
 }
 
 /// Apply the socket state callback and refresh the socket configuration.
-fn install_socket_options(channeldata: &ChannelData, optmask: c_int, options: &ares_options) {
+fn install_socket_options(channeldata: &ChannelData, optmask: c_int, options: &ares_options) -> Result<(), c_int> {
     if optmask & ARES_OPT_SOCK_STATE_CB != 0 {
         channeldata.sock_state_cb.set(options.sock_state_cb);
         channeldata.sock_state_cb_data.set(options.sock_state_cb_data);
     }
-    channeldata.refresh_socket_config();
+    channeldata.refresh_socket_config().map_err(|e| e.code())
 }
 
 /// Report the stored socket state callback. `out` is a raw pointer because the
@@ -349,7 +361,7 @@ fn save_socket_options(channeldata: &ChannelData, out: *mut ares_options, mask: 
 /// Decode `ARES_OPT_SORTLIST`; `Some(empty)` means explicit `nsort == 0` (clears).
 fn decode_sortlist_options(options: &ares_options) -> Result<Option<Vec<(IpAddr, u8)>>, c_int> {
     if options.nsort <= 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(Vec::new_in(crate::mem::allocator())));
     }
     if options.sortlist.is_null() {
         return Err(ARES_EBADSTR);
@@ -360,10 +372,10 @@ fn decode_sortlist_options(options: &ares_options) -> Result<Option<Vec<(IpAddr,
     decode_sortlist(patterns).map(Some)
 }
 
-/// Copy sortlist entries into a caller-owned libc array.
+/// Copy sortlist entries into a caller-owned callback-allocated array.
 fn save_sortlist(entries: &[crate::core::sortlist::SortlistEntry]) -> Option<(*mut apattern, c_int)> {
     let count = entries.len();
-    let arr = unsafe { libc::malloc(count * std::mem::size_of::<apattern>()) as *mut apattern };
+    let arr = crate::mem::malloc(count.checked_mul(std::mem::size_of::<apattern>())?) as *mut apattern;
     if arr.is_null() {
         return None;
     }
@@ -408,7 +420,8 @@ macro_rules! save_opt_field {
 pub unsafe extern "C" fn ares_save_options(channel: *const ChannelData, options: *mut ares_options, optmask: *mut c_int) -> c_int {
     if options.is_null() || optmask.is_null() || channel.is_null() { return ARES_ENODATA; }
     let Some((_guard, channeldata)) = (unsafe { channel_access(channel) }) else { return ARES_ENODATA; };
-    let saved = channeldata.state.borrow().saved_options();
+    let state = channeldata.state.borrow();
+    let saved = state.saved_options();
     let out = options;
     let mut mask = saved.mask;
 
@@ -447,14 +460,18 @@ pub unsafe extern "C" fn ares_save_options(channel: *const ChannelData, options:
     // Servers/domains are malloc'd for the caller. An allocation failure is
     // ARES_ENOMEM (upstream behavior); fields already written remain freeable.
     if mask & ARES_OPT_SERVERS != 0 {
-        let count = saved.v4_servers.len();
+        let v4_servers = saved.servers.iter().filter_map(|(ip, _)| match ip {
+            IpAddr::V4(v4) => Some(*v4), _ => None,
+        });
+        let count = v4_servers.clone().count();
         if count > 0 {
-            let ptr = unsafe { libc::malloc(count * std::mem::size_of::<in_addr>()) as *mut in_addr };
+            let Some(size) = count.checked_mul(std::mem::size_of::<in_addr>()) else { return ARES_ENOMEM };
+            let ptr = crate::mem::malloc(size) as *mut in_addr;
             if ptr.is_null() {
                 return ARES_ENOMEM;
             }
-            for (i, v4) in saved.v4_servers.iter().enumerate() {
-                unsafe { *ptr.add(i) = in_addr { s_addr: u32::from(*v4).to_be() } };
+            for (i, v4) in v4_servers.enumerate() {
+                unsafe { *ptr.add(i) = in_addr { s_addr: u32::from(v4).to_be() } };
             }
             unsafe {
                 std::ptr::addr_of_mut!((*out).servers).write(ptr);
@@ -467,22 +484,28 @@ pub unsafe extern "C" fn ares_save_options(channel: *const ChannelData, options:
     if mask & ARES_OPT_DOMAINS != 0 {
         let count = saved.domains.len();
         if count > 0 {
-            let arr = unsafe { libc::malloc(count * std::mem::size_of::<*mut c_char>()) as *mut *mut c_char };
+            let Some(size) = count.checked_mul(std::mem::size_of::<*mut c_char>()) else { return ARES_ENOMEM };
+            let arr = crate::mem::malloc(size) as *mut *mut c_char;
             if arr.is_null() {
                 return ARES_ENOMEM;
             }
-            for (i, cstr) in saved.domains.into_iter().enumerate() {
-                unsafe { *arr.add(i) = cstr.into_raw() };
-            }
             unsafe {
                 std::ptr::addr_of_mut!((*out).domains).write(arr);
-                std::ptr::addr_of_mut!((*out).ndomains).write(count as c_int);
+                std::ptr::addr_of_mut!((*out).ndomains).write(0);
+            }
+            for (i, domain) in saved.domains.iter().enumerate() {
+                let cstr = save_string(domain);
+                if cstr.is_null() { return ARES_ENOMEM; }
+                unsafe {
+                    arr.add(i).write(cstr);
+                    std::ptr::addr_of_mut!((*out).ndomains).write((i + 1) as c_int);
+                }
             }
         } else {
             unsafe { std::ptr::addr_of_mut!((*out).ndomains).write(0) };
         }
     }
-    if mask & ARES_OPT_SORTLIST != 0 && !save_sortlist_into(out, &saved.sortlist) {
+    if mask & ARES_OPT_SORTLIST != 0 && !save_sortlist_into(out, saved.sortlist) {
         return ARES_ENOMEM;
     }
 
@@ -490,13 +513,19 @@ pub unsafe extern "C" fn ares_save_options(channel: *const ChannelData, options:
         unsafe { std::ptr::addr_of_mut!((*out).maxtimeout).write(maxtimeout) };
     }
     if let Some(lookups) = saved.lookups {
-        unsafe { std::ptr::addr_of_mut!((*out).lookups).write(lookups.into_raw()) };
+        let ptr = save_string(lookups);
+        if ptr.is_null() { return ARES_ENOMEM; }
+        unsafe { std::ptr::addr_of_mut!((*out).lookups).write(ptr) };
     }
     if let Some(path) = saved.resolvconf_path {
-        unsafe { std::ptr::addr_of_mut!((*out).resolvconf_path).write(path.into_raw()) };
+        let ptr = save_string(path);
+        if ptr.is_null() { return ARES_ENOMEM; }
+        unsafe { std::ptr::addr_of_mut!((*out).resolvconf_path).write(ptr) };
     }
     if let Some(path) = saved.hosts_path {
-        unsafe { std::ptr::addr_of_mut!((*out).hosts_path).write(path.into_raw()) };
+        let ptr = save_string(path);
+        if ptr.is_null() { return ARES_ENOMEM; }
+        unsafe { std::ptr::addr_of_mut!((*out).hosts_path).write(ptr) };
     }
     if let Some(ttl) = saved.qcache_max_ttl {
         unsafe { std::ptr::addr_of_mut!((*out).qcache_max_ttl).write(ttl) };
@@ -524,9 +553,15 @@ fn save_flags_and_ednspsz(out: *mut ares_options, flags: c_int, ednspsz: c_int, 
     save_opt_field!(out, mask, ARES_OPT_EDNSPSZ, ednspsz, ednspsz);
 }
 
+fn save_string(value: &str) -> *mut c_char {
+    // Preserve the previous empty-string fallback for embedded NULs.
+    let bytes = if value.as_bytes().contains(&0) { &[] } else { value.as_bytes() };
+    unsafe { crate::ffi::convert::malloc_cstr(bytes) }
+}
+
 fn free_sortlist(ptr: *mut apattern) {
     if !ptr.is_null() {
-        unsafe { libc::free(ptr as *mut c_void) };
+        unsafe { crate::mem::free(ptr as *mut c_void) };
     }
 }
 
@@ -568,7 +603,7 @@ pub unsafe extern "C" fn ares_destroy_options(options: *mut ares_options) {
     let opts = unsafe { &mut *options };
 
     if !opts.servers.is_null() {
-        unsafe { libc::free(opts.servers as *mut c_void) };
+        unsafe { crate::mem::free(opts.servers as *mut c_void) };
         opts.servers = std::ptr::null_mut();
     }
 
@@ -578,27 +613,27 @@ pub unsafe extern "C" fn ares_destroy_options(options: *mut ares_options) {
         for i in 0..opts.ndomains {
             let ptr = unsafe { *opts.domains.add(i as usize) };
             if !ptr.is_null() {
-                drop(unsafe { std::ffi::CString::from_raw(ptr) });
+                unsafe { crate::mem::free(ptr.cast()) };
             }
         }
-        unsafe { libc::free(opts.domains as *mut c_void) };
+        unsafe { crate::mem::free(opts.domains as *mut c_void) };
         opts.domains = std::ptr::null_mut();
     }
 
     take_sortlist(opts);
 
     if !opts.lookups.is_null() {
-        drop(unsafe { std::ffi::CString::from_raw(opts.lookups) });
+        unsafe { crate::mem::free(opts.lookups.cast()) };
         opts.lookups = std::ptr::null_mut();
     }
 
     if !opts.resolvconf_path.is_null() {
-        drop(unsafe { std::ffi::CString::from_raw(opts.resolvconf_path) });
+        unsafe { crate::mem::free(opts.resolvconf_path.cast()) };
         opts.resolvconf_path = std::ptr::null_mut();
     }
 
     if !opts.hosts_path.is_null() {
-        drop(unsafe { std::ffi::CString::from_raw(opts.hosts_path) });
+        unsafe { crate::mem::free(opts.hosts_path.cast()) };
         opts.hosts_path = std::ptr::null_mut();
     }
 }

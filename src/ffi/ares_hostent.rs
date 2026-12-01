@@ -1,15 +1,22 @@
-use std::ffi::CString;
-use crate::ffi::cnullterminated;
+use crate::mem::{drop_box, CString};
 
 pub unsafe fn free_hostent(hostent: *mut libc::hostent) {
     // Upstream treats a NULL host as a no-op.
     if hostent.is_null() { return; }
     unsafe {
-        let hostent = Box::from_raw(hostent);
-        drop(CString::from_raw(hostent.h_name));
-        let vec = cnullterminated::into_vec(hostent.h_aliases);
-        for v in vec { drop(CString::from_raw(v)); }
-        let vec = cnullterminated::into_vec(hostent.h_addr_list);
-        for v in vec { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(v, hostent.h_length as usize))); }
+        let hostent_ref = &*hostent;
+        if !hostent_ref.h_name.is_null() { drop(CString::from_raw(hostent_ref.h_name)); }
+        for (array, addresses) in [(hostent_ref.h_aliases, false), (hostent_ref.h_addr_list, true)] {
+            if array.is_null() { continue; }
+            let mut len = 0;
+            while !(*array.add(len)).is_null() {
+                let value = *array.add(len);
+                if addresses { drop_box(std::ptr::slice_from_raw_parts_mut(value, hostent_ref.h_length as usize)); }
+                else { drop(CString::from_raw(value)); }
+                len += 1;
+            }
+            drop_box(std::ptr::slice_from_raw_parts_mut(array, len + 1));
+        }
+        drop_box(hostent);
     }
 }

@@ -24,12 +24,11 @@
 use super::*;
 use crate::async_runtime::{InterestChanges, InterestUpdate};
 use crate::ffi::ares_socket::{ares_fd_events_t, ARES_FD_EVENT_READ, ARES_FD_EVENT_WRITE};
-use rustix::buffer::spare_capacity;
 use rustix::event::{epoll, poll, PollFd, PollFlags};
 use rustix::fd::{BorrowedFd, OwnedFd, RawFd};
 use rustix::io::Errno;
 use rustix::pipe::{pipe_with, PipeFlags};
-use std::collections::HashMap;
+use crate::mem::{HashMap, Vec};
 
 /// Whether `evsys` names a backend available here (upstream: otherwise `ARES_ENOTIMP`).
 pub(crate) fn supported(evsys: c_int) -> bool {
@@ -49,16 +48,20 @@ fn timespec(timeout_ms: i32) -> rustix::event::Timespec {
     rustix::event::Timespec { tv_sec: ms / 1000, tv_nsec: ((ms % 1000) * 1_000_000) as _ }
 }
 
-/// Event-thread self-pipe; `wake` is nonblocking (a full pipe means the thread is already runnable).
+/// The event thread owns the read end; the channel owns the write end.
+/// Closing the write end requests shutdown, even if the pipe is full.
 pub(crate) struct WakePipe {
     read: OwnedFd,
+}
+
+pub(crate) struct WakeSender {
     write: OwnedFd,
 }
 
 impl WakePipe {
-    pub(crate) fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<(Self, WakeSender)> {
         let (read, write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).ok()?;
-        Some(WakePipe { read, write })
+        Some((WakePipe { read }, WakeSender { write }))
     }
 
     pub(crate) fn read_fd(&self) -> RawFd {
@@ -66,14 +69,25 @@ impl WakePipe {
         self.read.as_raw_fd()
     }
 
-    pub(crate) fn wake(&self) {
-        // EAGAIN (pipe full) and EINTR are benign: the thread is already awake.
-        let _ = rustix::io::write(&self.write, &[1u8]);
-    }
-
-    pub(crate) fn drain(&self) {
+    /// Consume pending notifications. EOF means the channel requested shutdown.
+    pub(crate) fn closed(&self) -> bool {
         let mut buf = [0u8; 64];
-        while matches!(rustix::io::read(&self.read, &mut buf[..]), Ok(n) if n > 0) {}
+        loop {
+            match rustix::io::read(&self.read, &mut buf[..]) {
+                Ok(0) => return true,
+                Ok(_) | Err(Errno::INTR) => continue,
+                Err(Errno::AGAIN) => return false,
+                Err(_) => return true,
+            }
+        }
+    }
+}
+
+impl WakeSender {
+    pub(crate) fn wake(&self) {
+        // A full pipe already makes the thread runnable. An interrupted write
+        // may not have written anything, so retry it.
+        while rustix::io::write(&self.write, &[1u8]) == Err(Errno::INTR) {}
     }
 }
 
@@ -127,7 +141,7 @@ pub(crate) enum Backend {
 
 /// What one wait produced: ready fds, and whether the wake pipe fired.
 pub(crate) struct Ready {
-    pub(crate) events: Vec<ares_fd_events_t>,
+    pub(crate) events: crate::mem::Vec<ares_fd_events_t>,
     pub(crate) woke: bool,
 }
 
@@ -138,14 +152,14 @@ impl Backend {
         match evsys {
             ARES_EVSYS_DEFAULT | ARES_EVSYS_EPOLL => match EpollSet::new() {
                 Some(set) => Backend::Epoll(set),
-                None => Backend::Poll(HashMap::new()),
+                None => Backend::Poll(crate::mem::hash_map()),
             },
-            _ => Backend::Poll(HashMap::new()),
+            _ => Backend::Poll(crate::mem::hash_map()),
         }
     }
 
     /// Edit the interest set: O(changes).
-    pub(crate) fn apply(&mut self, changes: InterestChanges) {
+    pub(crate) fn apply(&mut self, changes: InterestChanges) -> Result<(), crate::mem::NoMemory> {
         match self {
             Backend::Poll(registry) => apply_to_registry(registry, &changes),
             Backend::Epoll(set) => set.apply(&changes),
@@ -155,7 +169,7 @@ impl Backend {
     /// Wait up to `timeout_ms` for a watched fd (or the wake pipe) to be ready.
     /// Errors and timeouts just mean "nothing ready": the caller still runs
     /// its timers.
-    pub(crate) fn wait(&mut self, wake: &WakePipe, timeout_ms: i32) -> Ready {
+    pub(crate) fn wait(&mut self, wake: &WakePipe, timeout_ms: i32) -> Result<Ready, crate::mem::NoMemory> {
         match self {
             Backend::Poll(registry) => wait_poll(registry, wake, timeout_ms),
             Backend::Epoll(set) => set.wait(wake, timeout_ms),
@@ -174,7 +188,10 @@ fn fd_event(fd: RawFd, read: bool, write: bool) -> ares_fd_events_t {
     ares_fd_events_t { fd, events: flags }
 }
 
-fn apply_to_registry(registry: &mut HashMap<RawFd, Registered>, changes: &InterestChanges) {
+fn apply_to_registry(
+    registry: &mut HashMap<RawFd, Registered>,
+    changes: &InterestChanges,
+) -> Result<(), crate::mem::NoMemory> {
     for &(fd, generation) in &changes.removed {
         if is_current(registry, fd, generation) {
             registry.remove(&fd);
@@ -185,18 +202,24 @@ fn apply_to_registry(registry: &mut HashMap<RawFd, Registered>, changes: &Intere
         match plan(registry.get(&u.fd).copied(), u) {
             Step::Keep => {}
             Step::Insert | Step::Update | Step::Replace => {
-                registry.insert(u.fd, want);
+                registry.insert(u.fd, want)?;
             }
             Step::Remove => {
                 registry.remove(&u.fd);
             }
         }
     }
+    Ok(())
 }
 
-fn wait_poll(registry: &HashMap<RawFd, Registered>, wake: &WakePipe, timeout_ms: i32) -> Ready {
+fn wait_poll(
+    registry: &HashMap<RawFd, Registered>,
+    wake: &WakePipe,
+    timeout_ms: i32,
+) -> Result<Ready, crate::mem::NoMemory> {
     let wake_fd = wake.read_fd();
-    let borrowed: Vec<(RawFd, BorrowedFd<'_>, PollFlags)> = std::iter::once((wake_fd, borrow(wake_fd), PollFlags::IN))
+    let borrowed: Vec<(RawFd, BorrowedFd<'_>, PollFlags)> = crate::mem::collect_vec(
+        std::iter::once((wake_fd, borrow(wake_fd), PollFlags::IN))
         .chain(registry.iter().map(|(&fd, r)| {
             let mut flags = PollFlags::empty();
             if r.read {
@@ -206,13 +229,14 @@ fn wait_poll(registry: &HashMap<RawFd, Registered>, wake: &WakePipe, timeout_ms:
                 flags |= PollFlags::OUT;
             }
             (fd, borrow(fd), flags)
-        }))
-        .collect();
-    let mut pollfds: Vec<PollFd<'_>> = borrowed.iter().map(|(_, b, flags)| PollFd::new(b, *flags)).collect();
+        })))?;
+    let mut pollfds: Vec<PollFd<'_>> = crate::mem::collect_vec(
+        borrowed.iter().map(|(_, b, flags)| PollFd::new(b, *flags)),
+    )?;
     let ts = timespec(timeout_ms);
     let _ = poll(&mut pollfds, Some(&ts));
 
-    let mut ready = Ready { events: Vec::new(), woke: false };
+    let mut ready = Ready { events: crate::mem::Vec::new_in(crate::mem::allocator()), woke: false };
     for ((fd, _, _), p) in borrowed.iter().zip(&pollfds) {
         let revents = p.revents();
         if revents.is_empty() {
@@ -225,16 +249,15 @@ fn wait_poll(registry: &HashMap<RawFd, Registered>, wake: &WakePipe, timeout_ms:
         // Errors/hangups wake both interests so a failed connect and a dead
         // read socket are driven without waiting for the timeout arm.
         let broken = revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
-        ready.events.push(fd_event(*fd, broken || revents.contains(PollFlags::IN), broken || revents.contains(PollFlags::OUT)));
+        ready.events.push(fd_event(*fd, broken || revents.contains(PollFlags::IN), broken || revents.contains(PollFlags::OUT)))?;
     }
-    ready
+    Ok(ready)
 }
 
 pub(crate) struct EpollSet {
     epfd: OwnedFd,
     registered: HashMap<RawFd, Registered>,
     wake_registered: Option<RawFd>,
-    buf: Vec<epoll::Event>,
 }
 
 fn epoll_flags(read: bool, write: bool) -> epoll::EventFlags {
@@ -251,11 +274,11 @@ fn epoll_flags(read: bool, write: bool) -> epoll::EventFlags {
 impl EpollSet {
     fn new() -> Option<Self> {
         let epfd = epoll::create(epoll::CreateFlags::CLOEXEC).ok()?;
-        Some(EpollSet { epfd, registered: HashMap::new(), wake_registered: None, buf: Vec::with_capacity(64) })
+        Some(EpollSet { epfd, registered: crate::mem::hash_map(), wake_registered: None })
     }
 
     /// One `epoll_ctl` per change. An fd the kernel refuses stays unwatched.
-    fn apply(&mut self, changes: &InterestChanges) {
+    fn apply(&mut self, changes: &InterestChanges) -> Result<(), crate::mem::NoMemory> {
         let epfd = &self.epfd;
         for &(fd, generation) in &changes.removed {
             if is_current(&self.registered, fd, generation) {
@@ -285,16 +308,17 @@ impl EpollSet {
             };
             match result {
                 Ok(()) => {
-                    self.registered.insert(u.fd, want);
+                    self.registered.insert(u.fd, want)?;
                 }
                 Err(_) => {
                     self.registered.remove(&u.fd);
                 }
             }
         }
+        Ok(())
     }
 
-    fn wait(&mut self, wake: &WakePipe, timeout_ms: i32) -> Ready {
+    fn wait(&mut self, wake: &WakePipe, timeout_ms: i32) -> Result<Ready, crate::mem::NoMemory> {
         let wake_fd = wake.read_fd();
         if self.wake_registered != Some(wake_fd) {
             let data = epoll::EventData::new_u64(wake_fd as u64);
@@ -303,11 +327,11 @@ impl EpollSet {
             }
         }
         let ts = timespec(timeout_ms);
-        let mut ready = Ready { events: Vec::new(), woke: false };
+        let mut ready = Ready { events: crate::mem::Vec::new_in(crate::mem::allocator()), woke: false };
 
-        self.buf.clear();
-        let _ = epoll::wait(&self.epfd, spare_capacity(&mut self.buf), Some(&ts));
-        for ev in &self.buf {
+        let mut buf: [std::mem::MaybeUninit<epoll::Event>; 64] = std::array::from_fn(|_| std::mem::MaybeUninit::uninit());
+        let Ok((events, _)) = epoll::wait(&self.epfd, &mut buf, Some(&ts)) else { return Ok(ready) };
+        for ev in events {
             // `Event` is packed on x86-64: copy the fields out, never borrow them.
             let (flags, data) = (ev.flags, ev.data);
             let fd = data.u64() as RawFd;
@@ -316,15 +340,16 @@ impl EpollSet {
                 continue;
             }
             let broken = flags.intersects(epoll::EventFlags::ERR | epoll::EventFlags::HUP);
-            ready.events.push(fd_event(fd, broken || flags.contains(epoll::EventFlags::IN), broken || flags.contains(epoll::EventFlags::OUT)));
+            ready.events.push(fd_event(fd, broken || flags.contains(epoll::EventFlags::IN), broken || flags.contains(epoll::EventFlags::OUT)))?;
         }
-        ready
+        Ok(ready)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mem::vec;
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
     use std::time::Instant;
@@ -337,6 +362,31 @@ mod tests {
         InterestChanges { removed, updates }
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore = "real event backend: poll/epoll and pipe syscalls are unavailable in Miri")]
+    fn closing_sender_wakes_and_stops_both_backends() {
+        for evsys in [ARES_EVSYS_POLL, ARES_EVSYS_EPOLL] {
+            for full in [false, true] {
+                let (reader, sender) = WakePipe::new().unwrap();
+                let mut backend = Backend::new(evsys);
+                assert!(!backend.wait(&reader, 0).unwrap().woke);
+                if full {
+                    let bytes = [1u8; 4096];
+                    loop {
+                        match rustix::io::write(&sender.write, &bytes) {
+                            Ok(_) | Err(Errno::INTR) => continue,
+                            Err(Errno::AGAIN) => break,
+                            result => panic!("filling the wake pipe: {result:?}"),
+                        }
+                    }
+                }
+                drop(sender);
+                assert!(backend.wait(&reader, 100).unwrap().woke);
+                assert!(reader.closed(), "shutdown must survive queued notifications");
+            }
+        }
+    }
+
     /// A UDP socket with one datagram already queued, so it is readable.
     fn readable_socket() -> UdpSocket {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -345,7 +395,7 @@ mod tests {
     }
 
     fn ready(backend: &mut Backend, wake: &WakePipe, ms: i32) -> Vec<i32> {
-        let mut fds: Vec<i32> = backend.wait(wake, ms).events.iter().map(|e| e.fd).collect();
+        let mut fds: Vec<i32> = crate::mem::collect_vec(backend.wait(wake, ms).unwrap().events.iter().map(|e| e.fd)).unwrap();
         fds.sort_unstable();
         fds
     }
@@ -356,14 +406,14 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn recycled_fd_number_is_reregistered() {
-        let wake = WakePipe::new().unwrap();
+        let (wake, _sender) = WakePipe::new().unwrap();
         let mut backend = Backend::new(ARES_EVSYS_EPOLL);
         assert!(matches!(backend, Backend::Epoll(_)));
         let mut reused = 0;
         for round in 1..=500u64 {
             let first = readable_socket();
             let fd = first.as_raw_fd();
-            backend.apply(changes(vec![upd(fd, round * 2, true, false)], vec![]));
+            backend.apply(changes(vec![upd(fd, round * 2, true, false)], vec![])).unwrap();
             assert_eq!(ready(&mut backend, &wake, 200), vec![fd]);
             drop(first); // closes fd; the kernel forgets the registration
 
@@ -374,7 +424,7 @@ mod tests {
             reused += 1;
             // The same number, registered again by a new source: a new generation,
             // and (as when the removal is still queued) no removal for the old one.
-            backend.apply(changes(vec![upd(fd, round * 2 + 1, true, false)], vec![]));
+            backend.apply(changes(vec![upd(fd, round * 2 + 1, true, false)], vec![])).unwrap();
             assert_eq!(ready(&mut backend, &wake, 200), vec![fd], "round {round}: recycled fd {fd} was not re-registered");
         }
         assert!(reused > 50, "fd numbers were not recycled ({reused}/500)");
@@ -386,11 +436,11 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn late_removal_of_old_generation_keeps_new_registration() {
         for evsys in [ARES_EVSYS_EPOLL, ARES_EVSYS_POLL] {
-            let wake = WakePipe::new().unwrap();
+            let (wake, _sender) = WakePipe::new().unwrap();
             let mut backend = Backend::new(evsys);
             let sock = readable_socket();
             let fd = sock.as_raw_fd();
-            backend.apply(changes(vec![upd(fd, 5, true, false)], vec![(fd, 4)]));
+            backend.apply(changes(vec![upd(fd, 5, true, false)], vec![(fd, 4)])).unwrap();
             assert_eq!(ready(&mut backend, &wake, 200), vec![fd], "evsys {evsys}");
         }
     }
@@ -400,20 +450,20 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn modify_and_remove_take_effect() {
         for evsys in [ARES_EVSYS_EPOLL, ARES_EVSYS_POLL] {
-            let wake = WakePipe::new().unwrap();
+            let (wake, _sender) = WakePipe::new().unwrap();
             let mut backend = Backend::new(evsys);
             let idle = UdpSocket::bind("127.0.0.1:0").unwrap(); // nothing to read, always writable
             let fd = idle.as_raw_fd();
-            backend.apply(changes(vec![upd(fd, 1, true, false)], vec![]));
+            backend.apply(changes(vec![upd(fd, 1, true, false)], vec![])).unwrap();
             assert!(ready(&mut backend, &wake, 50).is_empty(), "evsys {evsys}: not readable yet");
-            backend.apply(changes(vec![upd(fd, 1, false, true)], vec![]));
+            backend.apply(changes(vec![upd(fd, 1, false, true)], vec![])).unwrap();
             assert_eq!(ready(&mut backend, &wake, 200), vec![fd], "evsys {evsys}: write interest");
-            backend.apply(changes(vec![], vec![(fd, 1)]));
+            backend.apply(changes(vec![], vec![(fd, 1)])).unwrap();
             assert!(ready(&mut backend, &wake, 50).is_empty(), "evsys {evsys}: removed");
             // `read == write == false` also means "watch nothing".
-            backend.apply(changes(vec![upd(fd, 2, false, true)], vec![]));
+            backend.apply(changes(vec![upd(fd, 2, false, true)], vec![])).unwrap();
             assert_eq!(ready(&mut backend, &wake, 200), vec![fd]);
-            backend.apply(changes(vec![upd(fd, 2, false, false)], vec![]));
+            backend.apply(changes(vec![upd(fd, 2, false, false)], vec![])).unwrap();
             assert!(ready(&mut backend, &wake, 50).is_empty(), "evsys {evsys}: no interest");
         }
     }
@@ -422,23 +472,22 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn interest_churn_matches_poll() {
-        let wake = WakePipe::new().unwrap();
+        let (wake, _sender) = WakePipe::new().unwrap();
         let mut epoll = Backend::new(ARES_EVSYS_EPOLL);
         let mut poll = Backend::new(ARES_EVSYS_POLL);
         for round in 0..300usize {
-            let socks: Vec<UdpSocket> = (0..4).map(|_| readable_socket()).collect();
-            let updates: Vec<InterestUpdate> = socks
+            let socks: Vec<UdpSocket> = crate::mem::collect_vec((0..4).map(|_| readable_socket())).unwrap();
+            let updates: Vec<InterestUpdate> = crate::mem::collect_vec(socks
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| (i + round) % 3 != 0)
-                .map(|(i, s)| upd(s.as_raw_fd(), (round * 10 + i) as u64 + 1, (i + round) % 2 != 0, (i + round) % 2 == 0))
-                .collect();
-            let removed: Vec<(i32, u64)> = updates.iter().map(|u| (u.fd, u.generation)).collect();
-            epoll.apply(changes(updates.clone(), vec![]));
-            poll.apply(changes(updates, vec![]));
+                .map(|(i, s)| upd(s.as_raw_fd(), (round * 10 + i) as u64 + 1, (i + round) % 2 != 0, (i + round) % 2 == 0))).unwrap();
+            let removed: Vec<(i32, u64)> = crate::mem::collect_vec(updates.iter().map(|u| (u.fd, u.generation))).unwrap();
+            epoll.apply(changes(updates.clone_in(crate::mem::allocator()).unwrap(), vec![])).unwrap();
+            poll.apply(changes(updates, vec![])).unwrap();
             assert_eq!(ready(&mut epoll, &wake, 200), ready(&mut poll, &wake, 200), "round {round}: epoll and poll disagree");
-            epoll.apply(changes(vec![], removed.clone()));
-            poll.apply(changes(vec![], removed));
+            epoll.apply(changes(vec![], removed.clone_in(crate::mem::allocator()).unwrap())).unwrap();
+            poll.apply(changes(vec![], removed)).unwrap();
         }
     }
 
@@ -446,14 +495,14 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn wake_pipe_interrupts_wait() {
         for evsys in [ARES_EVSYS_EPOLL, ARES_EVSYS_POLL] {
-            let wake = WakePipe::new().unwrap();
+            let (wake, sender) = WakePipe::new().unwrap();
             let mut backend = Backend::new(evsys);
-            wake.wake();
+            sender.wake();
             let started = Instant::now();
-            let r = backend.wait(&wake, 5000);
+            let r = backend.wait(&wake, 5000).unwrap();
             assert!(r.woke && started.elapsed().as_millis() < 1000);
-            wake.drain();
-            assert!(!backend.wait(&wake, 10).woke);
+            assert!(!wake.closed());
+            assert!(!backend.wait(&wake, 10).unwrap().woke);
         }
     }
 
@@ -462,14 +511,14 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn more_ready_fds_than_one_wait_returns() {
-        let wake = WakePipe::new().unwrap();
+        let (wake, _sender) = WakePipe::new().unwrap();
         let mut backend = Backend::new(ARES_EVSYS_EPOLL);
-        let socks: Vec<UdpSocket> = (0..200).map(|_| readable_socket()).collect();
-        let updates = socks.iter().enumerate().map(|(i, s)| upd(s.as_raw_fd(), i as u64 + 1, true, false)).collect();
-        backend.apply(changes(updates, vec![]));
-        let mut seen = std::collections::HashSet::new();
+        let socks: Vec<UdpSocket> = crate::mem::collect_vec((0..200).map(|_| readable_socket())).unwrap();
+        let updates = crate::mem::collect_vec(socks.iter().enumerate().map(|(i, s)| upd(s.as_raw_fd(), i as u64 + 1, true, false))).unwrap();
+        backend.apply(changes(updates, vec![])).unwrap();
+        let mut seen = crate::mem::hash_set();
         for _ in 0..50 {
-            seen.extend(backend.wait(&wake, 100).events.iter().map(|e| e.fd));
+            seen.extend(backend.wait(&wake, 100).unwrap().events.iter().map(|e| e.fd)).unwrap();
             if seen.len() == socks.len() {
                 return;
             }
@@ -482,18 +531,18 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn unwatchable_fd_is_left_unwatched_not_spun_on() {
-        let wake = WakePipe::new().unwrap();
+        let (wake, _sender) = WakePipe::new().unwrap();
         let file = std::fs::File::open("/proc/self/exe").unwrap();
         let fd = file.as_raw_fd();
 
         let mut epoll = Backend::new(ARES_EVSYS_EPOLL);
-        epoll.apply(changes(vec![upd(fd, 1, true, false)], vec![]));
+        epoll.apply(changes(vec![upd(fd, 1, true, false)], vec![])).unwrap();
         let started = Instant::now();
         assert!(ready(&mut epoll, &wake, 150).is_empty());
         assert!(started.elapsed().as_millis() >= 100, "returned early: spinning on an unwatchable fd");
 
         let mut poll = Backend::new(ARES_EVSYS_POLL);
-        poll.apply(changes(vec![upd(fd, 1, true, false)], vec![]));
+        poll.apply(changes(vec![upd(fd, 1, true, false)], vec![])).unwrap();
         assert_eq!(ready(&mut poll, &wake, 150), vec![fd]);
     }
 }

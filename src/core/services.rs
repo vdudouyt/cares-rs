@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use crate::mem::{HashMap, String};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Protocol {
@@ -18,19 +16,23 @@ pub struct Services {
 impl Default for Services {
     fn default() -> Self {
         Self::from_path("/etc/services").unwrap_or_else(|_| Services {
-            entries: HashMap::new(),
+            entries: crate::mem::hash_map(),
         })
     }
 }
 
 impl Services {
     pub fn from_path(path: &str) -> Result<Self, std::io::Error> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let mut entries = HashMap::new();
+        let bytes = fallible_collections2::fs::read_to_end_in(path, crate::mem::allocator())
+            .map_err(|e| match e {
+                fallible_collections2::fs::Error::Os(n) => std::io::Error::from_raw_os_error(n),
+                _ => std::io::ErrorKind::InvalidData.into(),
+            })?;
+        let content = std::str::from_utf8(&bytes)
+            .map_err(|_| std::io::ErrorKind::InvalidData)?;
+        let mut entries = crate::mem::hash_map();
 
-        for line in reader.lines() {
-            let line = line?;
+        for line in content.lines() {
             let line = line.trim();
 
             if line.is_empty() || line.starts_with('#') {
@@ -64,15 +66,19 @@ impl Services {
                 continue;
             };
 
-            let protocol = match proto_str.to_lowercase().as_str() {
-                "tcp" => Protocol::Tcp,
-                "udp" => Protocol::Udp,
-                "sctp" => Protocol::Sctp,
-                "dccp" => Protocol::Dccp,
-                _ => continue,
+            let protocol = if proto_str.eq_ignore_ascii_case("tcp") {
+                Protocol::Tcp
+            } else if proto_str.eq_ignore_ascii_case("udp") {
+                Protocol::Udp
+            } else if proto_str.eq_ignore_ascii_case("sctp") {
+                Protocol::Sctp
+            } else if proto_str.eq_ignore_ascii_case("dccp") {
+                Protocol::Dccp
+            } else {
+                continue;
             };
 
-            entries.insert((port, protocol), service_name.to_string());
+            entries.insert((port, protocol), crate::mem::string_from(service_name).map_err(|_| crate::mem::NoMemory)?).map_err(|_| crate::mem::NoMemory)?;
         }
 
         Ok(Services { entries })

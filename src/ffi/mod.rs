@@ -2,14 +2,14 @@ pub mod ares_data;
 mod ares_hostent;
 pub mod ares_options;
 pub mod ares_socket;
-mod cnullterminated;
 mod clinkedlist;
 pub mod dns_record;
 pub mod error;
 mod offset_of;
 
 use std::ffi::{ c_int, c_uint, c_void, c_char };
-use std::ffi::{ CString, CStr };
+use std::ffi::CStr;
+use crate::mem::CString;
 use std::net::IpAddr;
 use std::cmp::min;
 use std::time::Instant;
@@ -27,7 +27,7 @@ use std::io::Cursor;
 
 mod addrinfo;
 mod convert;
-mod channel;
+pub(crate) mod channel;
 mod event_backend;
 mod event_thread;
 mod lookups;
@@ -85,11 +85,11 @@ pub type ares_pending_write_cb = Option<unsafe extern "C" fn(data: *mut c_void)>
 
 #[no_mangle]
 pub extern "C" fn ares_library_init(_flags: c_int) -> c_int {
+    crate::mem::init(None, None, None);
     ARES_SUCCESS
 }
 
-/// `ares_library_init_mem`: allocator hooks are accepted but not used; the
-/// library keeps using the system allocator.
+/// Install library allocation callbacks; null callbacks retain their current values.
 #[no_mangle]
 pub extern "C" fn ares_library_init_mem(
     flags: c_int,
@@ -97,12 +97,14 @@ pub extern "C" fn ares_library_init_mem(
     afree: Option<unsafe extern "C" fn(ptr: *mut c_void)>,
     arealloc: Option<unsafe extern "C" fn(ptr: *mut c_void, size: libc::size_t) -> *mut c_void>,
 ) -> c_int {
-    let _ = (flags, amalloc, afree, arealloc);
+    let _ = flags;
+    crate::mem::init(amalloc, afree, arealloc);
     ARES_SUCCESS
 }
 
 #[no_mangle]
 pub extern "C" fn ares_library_cleanup() {
+    crate::mem::cleanup();
 }
 
 /// Report ARES_TRUE (1); every channel has its own event thread and lock.
@@ -250,5 +252,9 @@ pub type AresServerStateCallback = unsafe extern "C" fn(server_string: *const c_
 
 #[no_mangle]
 pub extern "C" fn ares_library_initialized() -> c_int {
+    // Upstream only tracks the init state on Windows; everywhere else library
+    // initialization is a no-op and this always returns ARES_SUCCESS. The init
+    // depth is still tracked internally so the final cleanup restores the
+    // system allocator (see mem::init/cleanup).
     ARES_SUCCESS
 }

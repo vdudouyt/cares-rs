@@ -15,7 +15,13 @@ impl AsyncClient {
     ) -> Result<ReservedQuery, AresError> {
         // Constructed queries validate the wide EDNSPSZ here, before spawning.
         self.edns_udp_size()?;
-        let payload = self.with_edns(dns_query_payload(name, qtype, qclass, self.recursion_desired())?)?;
+        let payload = self.with_edns(dns_query_payload(
+            name,
+            qtype,
+            qclass,
+            self.recursion_desired(),
+            self.shared.next_u16(),
+        )?)?;
         if no_servers(self) {
             return Err(ARES_ENOSERVER.into());
         }
@@ -32,28 +38,28 @@ impl AsyncClient {
         if no_servers(self) {
             return Err(ARES_ENOSERVER.into());
         }
-        self.reserve(BytesMut::from(query_buf))
+        self.reserve(ByteBuf::from_slice_in(query_buf, crate::mem::allocator())?)
     }
 
     /// Reserve a channel-unique transaction id (upstream `generate_unique_qid`)
     /// and stamp it on `payload`; it stays reserved until the query ends.
     /// `ARES_ENOMEM` when all 65536 ids are in flight.
-    pub(crate) fn reserve(&self, mut payload: BytesMut) -> Result<ReservedQuery, AresError> {
+    pub(crate) fn reserve(&self, mut payload: ByteBuf) -> Result<ReservedQuery, AresError> {
         if payload.len() < 2 {
             return Err(ARES_EBADQUERY.into());
         }
-        let lease = QidLease::reserve(&self.shared).ok_or(AresError::from(ARES_ENOMEM))?;
+        let lease = QidLease::reserve(&self.shared).map_err(|_| AresError::from(ARES_ENOMEM))?;
         payload[0..2].copy_from_slice(&lease.id().to_be_bytes());
         Ok(ReservedQuery { payload, lease })
     }
 }
 
 /// Wrap a DNS payload in the 2-byte big-endian length prefix (RFC 1035 §4.2.2).
-pub(super) fn frame_tcp(payload: &[u8]) -> BytesMut {
-    let mut framed = BytesMut::with_capacity(2 + payload.len());
-    framed.put_u16(payload.len() as u16);
-    framed.extend_from_slice(payload);
-    framed
+pub(super) fn frame_tcp(payload: &[u8]) -> Result<ByteBuf, AresError> {
+    let mut framed = ByteBuf::with_capacity_in(2 + payload.len(), crate::mem::allocator())?;
+    framed.put_u16(payload.len() as u16).map_err(AresError::from)?;
+    framed.extend_from_slice(payload)?;
+    Ok(framed)
 }
 
 /// Validate an untruncated class/type pair like ares_dns_record_query_add: both
@@ -76,21 +82,19 @@ pub(crate) fn dns_query_payload(
     qtype: u32,
     qclass: u32,
     rd: bool,
-) -> Result<BytesMut, AresError> {
-    let transaction_id = rand::thread_rng().r#gen::<u16>();
-    let packet = build_query(name, qclass, qtype, transaction_id, rd, 0)?;
-    Ok(BytesMut::from(packet.as_slice()))
+    transaction_id: u16,
+) -> Result<ByteBuf, AresError> {
+    build_query(name, qclass, qtype, transaction_id, rd, 0)
 }
 
 /// Duplicate a caller-supplied record via serialize/parse, replace query[0]'s
 /// name, and stamp a fresh id.
-pub(super) fn payload_from_template(template: &ares_dns_record_t, name: &str) -> Result<BytesMut, AresError> {
+pub(super) fn payload_from_template(template: &ares_dns_record_t, name: &str, id: u16) -> Result<ByteBuf, AresError> {
     let wire = write_record(template)?;
     let mut rec = parse_record(&wire, 0)?;
     rec.query_set_name(0, name)?;
-    rec.set_id(rand::thread_rng().r#gen::<u16>());
-    let out = write_record(&rec)?;
-    Ok(BytesMut::from(out.as_slice()))
+    rec.set_id(id);
+    write_record(&rec)
 }
 
 /// The pure body of ares_create_query/ares_mkquery: escaped-name analysis, RFC
@@ -103,7 +107,7 @@ pub(crate) fn build_query(
     id: u16,
     rd: bool,
     max_udp_size: i32,
-) -> Result<Vec<u8>, AresError> {
+) -> Result<ByteBuf, AresError> {
     let max_udp_size: u16 = if max_udp_size > 0 {
         if max_udp_size > u16::MAX as i32 {
             return Err(ARES_EFORMERR.into());
@@ -124,13 +128,14 @@ pub(crate) fn build_query(
         false
     };
 
-    let lower = name_str.to_lowercase();
     let check = if has_unescaped_trailing_dot {
-        lower.strip_suffix('.').unwrap_or(&lower)
+        name_str.strip_suffix('.').unwrap_or(name_str)
     } else {
-        &lower
+        name_str
     };
-    if check.ends_with(".onion") || check == "onion" {
+    let is_onion = check.eq_ignore_ascii_case("onion")
+        || check.get(check.len().saturating_sub(6)..).is_some_and(|suffix| suffix.eq_ignore_ascii_case(".onion"));
+    if is_onion {
         return Err(ARES_ENOTFOUND.into());
     }
 
@@ -142,10 +147,10 @@ pub(crate) fn build_query(
     } else {
         name_str
     };
-    let labels: Vec<&str> = if clean_name.is_empty() {
-        vec![]
+    let labels: crate::mem::Vec<&str> = if clean_name.is_empty() {
+        crate::mem::empty_vec()
     } else {
-        let mut result = Vec::new();
+        let mut result = crate::mem::empty_vec();
         let mut current_start = 0;
         let bytes = clean_name.as_bytes();
         let mut i = 0;
@@ -153,7 +158,7 @@ pub(crate) fn build_query(
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 i += 2;
             } else if bytes[i] == b'.' {
-                result.push(&clean_name[current_start..i]);
+                result.push(&clean_name[current_start..i])?;
                 current_start = i + 1;
                 i += 1;
             } else {
@@ -163,7 +168,7 @@ pub(crate) fn build_query(
         if current_start <= bytes.len() {
             let last = &clean_name[current_start..];
             if !last.is_empty() {
-                result.push(last);
+                result.push(last)?;
             }
         }
         result
@@ -172,7 +177,7 @@ pub(crate) fn build_query(
     // Total is the unescaped presentation length (upstream's 255-byte check).
     let mut total_len = 0usize;
     for label in &labels {
-        let unescaped = unescape_label(label);
+        let unescaped = unescape_label(label)?;
         if unescaped.is_empty() {
             return Err(ARES_EBADNAME.into());
         }
@@ -192,69 +197,80 @@ pub(crate) fn build_query(
     }
 
     let flags: u16 = if rd { 0x0100 } else { 0x0000 };
-    let mut packet = Vec::with_capacity(512);
-    packet.extend_from_slice(&id.to_be_bytes());
-    packet.extend_from_slice(&flags.to_be_bytes());
-    packet.extend_from_slice(&1u16.to_be_bytes());
-    packet.extend_from_slice(&0u16.to_be_bytes());
-    packet.extend_from_slice(&0u16.to_be_bytes());
+    let mut packet = ByteBuf::with_capacity_in(512, crate::mem::allocator())?;
+    packet.extend_from_slice(&id.to_be_bytes())?;
+    packet.extend_from_slice(&flags.to_be_bytes())?;
+    packet.extend_from_slice(&1u16.to_be_bytes())?;
+    packet.extend_from_slice(&0u16.to_be_bytes())?;
+    packet.extend_from_slice(&0u16.to_be_bytes())?;
     let arcount: u16 = if max_udp_size > 0 { 1 } else { 0 };
-    packet.extend_from_slice(&arcount.to_be_bytes());
+    packet.extend_from_slice(&arcount.to_be_bytes())?;
 
     for label in &labels {
-        let unescaped = unescape_label(label);
+        let unescaped = unescape_label(label)?;
         if unescaped.len() > 63 {
             return Err(ARES_EBADNAME.into());
         }
-        packet.push(unescaped.len() as u8);
-        packet.extend_from_slice(&unescaped);
+        packet.push(unescaped.len() as u8)?;
+        packet.extend_from_slice(&unescaped)?;
     }
-    packet.push(0);
-    packet.extend_from_slice(&(qtype as u16).to_be_bytes());
-    packet.extend_from_slice(&(dnsclass as u16).to_be_bytes());
+    packet.push(0)?;
+    packet.extend_from_slice(&(qtype as u16).to_be_bytes())?;
+    packet.extend_from_slice(&(dnsclass as u16).to_be_bytes())?;
 
     if max_udp_size > 0 {
-        packet.push(0);
-        packet.extend_from_slice(&41u16.to_be_bytes());
-        packet.extend_from_slice(&max_udp_size.to_be_bytes());
-        packet.extend_from_slice(&0u32.to_be_bytes());
-        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.push(0)?;
+        packet.extend_from_slice(&41u16.to_be_bytes())?;
+        packet.extend_from_slice(&max_udp_size.to_be_bytes())?;
+        packet.extend_from_slice(&0u32.to_be_bytes())?;
+        packet.extend_from_slice(&0u16.to_be_bytes())?;
     }
 
     Ok(packet)
 }
 
 /// Decode a presentation-form label: `\.` escapes and `\DDD` numeric escapes.
-fn unescape_label(label: &str) -> Vec<u8> {
-    let mut result = Vec::with_capacity(label.len());
+fn unescape_label(label: &str) -> Result<ByteBuf, AresError> {
+    let mut result = ByteBuf::with_capacity_in(label.len(), crate::mem::allocator())?;
     let bytes = label.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             if i + 3 < bytes.len() && bytes[i+1].is_ascii_digit() && bytes[i+2].is_ascii_digit() && bytes[i+3].is_ascii_digit() {
                 let val = (bytes[i+1] - b'0') as u16 * 100 + (bytes[i+2] - b'0') as u16 * 10 + (bytes[i+3] - b'0') as u16;
-                result.push(val as u8);
+                result.push(val as u8)?;
                 i += 4;
             } else {
-                result.push(bytes[i+1]);
+                result.push(bytes[i+1])?;
                 i += 2;
             }
         } else {
-            result.push(bytes[i]);
+            result.push(bytes[i])?;
             i += 1;
         }
     }
-    result
+    Ok(result)
 }
 
-pub(crate) fn rdns_name(ip: IpAddr) -> String {
+pub(crate) fn rdns_name(ip: IpAddr) -> Result<crate::mem::String, AresError> {
+    use std::fmt::Write;
+    let mut out = crate::mem::String::new_in(crate::mem::allocator());
     match ip {
-        IpAddr::V4(v4) => v4.octets().into_iter().rev().map(|b| b.to_string())
-            .collect::<Vec<_>>().join(".") + ".in-addr.arpa",
+        IpAddr::V4(v4) => {
+            for byte in v4.octets().iter().rev() {
+                write!(out, "{byte}.").map_err(|_| ARES_ENOMEM)?;
+            }
+            out.push_str("in-addr.arpa")?;
+        }
         // IPv6 nibbles are emitted low nibble first.
-        IpAddr::V6(v6) => v6.octets().into_iter().flat_map(|b| [b >> 4, b & 0x0f]).map(|n| format!("{:x}", n))
-            .collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(".") + ".ip6.arpa",
+        IpAddr::V6(v6) => {
+            for byte in v6.octets().iter().rev() {
+                write!(out, "{:x}.{:x}.", byte & 0x0f, byte >> 4).map_err(|_| ARES_ENOMEM)?;
+            }
+            out.push_str("ip6.arpa")?;
+        }
     }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -263,11 +279,11 @@ mod tests {
 
     #[test]
     fn query_payload_writes_class_and_rd_flag() {
-        let p = dns_query_payload("example.com", 1, 3, true).expect("payload");
+        let p = dns_query_payload("example.com", 1, 3, true, 0).expect("payload");
         assert_eq!(p[2], 0x01);
         assert_eq!(&p[p.len() - 2..], &3u16.to_be_bytes());
 
-        let p = dns_query_payload("example.com", 1, 1, false).expect("payload");
+        let p = dns_query_payload("example.com", 1, 1, false, 0).expect("payload");
         assert_eq!(p[2] & 0x01, 0);
         assert_eq!(&p[p.len() - 2..], &1u16.to_be_bytes());
     }
@@ -344,7 +360,7 @@ mod tests {
         use crate::ffi::dns_record::ARES_FLAG_RD;
         let mut rec = ares_dns_record_t::new(7, ARES_FLAG_RD, 0, 0);
         rec.query_add("a.example", 1, 3).expect("query_add");
-        let payload = payload_from_template(&rec, "b.example").expect("template payload");
+        let payload = payload_from_template(&rec, "b.example", 7).expect("template payload");
         let parsed = parse_record(&payload, 0).expect("parse payload");
         let (name, qtype, qclass) = parsed.query_at(0).expect("query");
         assert_eq!(name.to_str().expect("name"), "b.example");

@@ -194,12 +194,25 @@ std::mutex            LibraryTest::lock_;
 bool LibraryTest::failsend_ = false;
 
 void LibraryTest::SetAllocFail(int nth) {
-  // Stub - alloc failure injection not supported in cares-rs
-  (void)nth;
+  lock_.lock();
+  assert(nth > 0);
+  assert(nth <= (int)(8 * sizeof(fails_)));
+  fails_ |= (1LL << (nth - 1));
+  lock_.unlock();
 }
 
 void LibraryTest::SetAllocSizeFail(size_t size) {
-  (void)size;
+  lock_.lock();
+  size_fails_[size]++;
+  lock_.unlock();
+}
+
+bool LibraryTest::AllocSizeFailPending(size_t size) {
+  lock_.lock();
+  std::map<size_t, int>::const_iterator it = size_fails_.find(size);
+  bool pending = (it != size_fails_.end() && it->second > 0);
+  lock_.unlock();
+  return pending;
 }
 
 void LibraryTest::ClearFails() {
@@ -208,6 +221,38 @@ void LibraryTest::ClearFails() {
   size_fails_.clear();
   failsend_ = false;
   lock_.unlock();
+}
+
+bool LibraryTest::ShouldAllocFail(size_t size) {
+  lock_.lock();
+  bool fail = (fails_ & 0x01);
+  fails_ >>= 1;
+  if (size_fails_[size] > 0) {
+    size_fails_[size]--;
+    fail = true;
+  }
+  lock_.unlock();
+  return fail;
+}
+
+void* LibraryTest::amalloc(size_t size) {
+  if (ShouldAllocFail(size) || size == 0) {
+    if (verbose) std::cerr << "Failing malloc(" << size << ") request" << std::endl;
+    return nullptr;
+  }
+  return malloc(size);
+}
+
+void* LibraryTest::arealloc(void *ptr, size_t size) {
+  if (ShouldAllocFail(size)) {
+    if (verbose) std::cerr << "Failing realloc(" << ptr << ", " << size << ") request" << std::endl;
+    return nullptr;
+  }
+  return realloc(ptr, size);
+}
+
+void LibraryTest::afree(void *ptr) {
+  free(ptr);
 }
 
 void LibraryTest::SetFailSend() {

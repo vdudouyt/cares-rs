@@ -4,7 +4,7 @@
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::ptr;
 
-use cares::ares_data::{ares_free_data, AresAddrPortNode};
+use cares::ares_data::{ares_free_data, AresAddrPortNode, AresNaptrReply};
 use cares::ares_options::{ares_destroy_options, ares_options, ares_save_options};
 use cares::ares_socket::{ares_set_socket_functions_ex, AresSocketFunctionsEx};
 use cares::dns_record::*;
@@ -23,6 +23,7 @@ const T_MX: u16 = 15;
 const T_TXT: u16 = 16;
 const T_AAAA: u16 = 28;
 const T_SRV: u16 = 33;
+const T_NAPTR: u16 = 35;
 
 fn encode_name(buf: &mut Vec<u8>, name: &str) {
     for label in name.split('.').filter(|l| !l.is_empty()) {
@@ -320,6 +321,62 @@ fn parse_srv_reply_and_free() {
         assert_eq!(rc, ARES_SUCCESS);
         assert!(!out.is_null());
         ares_free_data(out);
+    }
+}
+
+/// NAPTR rdata: order, preference, three character-strings, then the
+/// `<domain-name>` replacement (encoded by `replacement`).
+fn naptr_rdata(order: u16, preference: u16, flags: &str, service: &str, regexp: &str, replacement: &[u8]) -> Vec<u8> {
+    let mut v = order.to_be_bytes().to_vec();
+    v.extend_from_slice(&preference.to_be_bytes());
+    for s in [flags, service, regexp] {
+        v.push(s.len() as u8);
+        v.extend_from_slice(s.as_bytes());
+    }
+    v.extend_from_slice(replacement);
+    v
+}
+
+#[test]
+fn parse_naptr_reply_expands_multi_label_replacement() {
+    // RFC 2915: the replacement is a <domain-name>, not a character-string;
+    // a multi-label value must be delivered whole rather than truncated to
+    // its first label.
+    let rdata = naptr_rdata(100, 10, "S", "SIP+D2U", "!^.*$!sip:example.com!", &name_bytes("replace.example.com"));
+    let buf = response("example.com", T_NAPTR, &[rr(T_NAPTR, &rdata)]);
+    unsafe {
+        let mut out: *mut AresNaptrReply = ptr::null_mut();
+        let rc = ares_parse_naptr_reply(buf.as_ptr(), buf.len() as c_int, &mut out);
+        assert_eq!(rc, ARES_SUCCESS);
+        assert!(!out.is_null());
+        assert_eq!(
+            CStr::from_ptr((*out).replacement).to_bytes(),
+            b"replace.example.com",
+            "the multi-label replacement must survive whole"
+        );
+        assert_eq!((*out).order, 100);
+        assert_eq!((*out).preference, 10);
+        ares_free_data(out.cast());
+    }
+}
+
+#[test]
+fn parse_naptr_reply_follows_compressed_replacement() {
+    // A compression pointer inside the replacement is relative to the message
+    // start (upstream ares_expand_name): here it names the question itself.
+    let rdata = naptr_rdata(100, 10, "S", "SIP+D2U", "!^.*$!sip:example.com!", &[0xC0, 0x0C]);
+    let buf = response("example.com", T_NAPTR, &[rr(T_NAPTR, &rdata)]);
+    unsafe {
+        let mut out: *mut AresNaptrReply = ptr::null_mut();
+        let rc = ares_parse_naptr_reply(buf.as_ptr(), buf.len() as c_int, &mut out);
+        assert_eq!(rc, ARES_SUCCESS);
+        assert!(!out.is_null());
+        assert_eq!(
+            CStr::from_ptr((*out).replacement).to_bytes(),
+            b"example.com",
+            "the compressed replacement must resolve against the message"
+        );
+        ares_free_data(out.cast());
     }
 }
 
